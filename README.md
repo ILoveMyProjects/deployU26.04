@@ -2,7 +2,11 @@
 
 QuickDeploy is an interactive application-stack installer for a fresh Ubuntu Server 26.04 LTS system. It first collects every selection and required value, displays a complete summary, and starts installation only after confirmation.
 
+Version 0.2 adds automatic Git project-directory naming, project identifier normalization, automatic web-root detection, and saved-configuration loading on later runs.
+
 ## Running the installer
+
+From an existing local copy of the repository:
 
 ```bash
 chmod +x start.sh
@@ -10,6 +14,119 @@ sudo ./start.sh
 ```
 
 The script intentionally refuses to run on Ubuntu versions other than 26.04.
+
+## Downloading from GitHub and running automatically
+
+The recommended first-run method clones the repository, validates the Bash syntax, and only then starts the installer:
+
+```bash
+sudo apt update
+sudo apt install -y git
+
+sudo rm -rf /opt/deployU26.04
+sudo git clone --depth 1 \
+  https://github.com/ILoveMyProjects/deployU26.04.git \
+  /opt/deployU26.04
+
+cd /opt/deployU26.04
+sudo bash -n start.sh
+sudo chmod 700 start.sh
+sudo ./start.sh
+```
+
+For a fully automatic download-and-run operation, use:
+
+```bash
+sudo bash -c '
+set -Eeuo pipefail
+
+apt-get update
+apt-get install -y git
+
+rm -rf /opt/deployU26.04
+git clone --depth 1 \
+  https://github.com/ILoveMyProjects/deployU26.04.git \
+  /opt/deployU26.04
+
+cd /opt/deployU26.04
+bash -n start.sh
+chmod 700 start.sh
+exec ./start.sh
+'
+```
+
+Do not pipe the remote script directly into Bash with `curl | bash`. Saving the repository locally allows the script syntax and contents to be checked before privileged execution.
+
+## Updating an existing installation copy
+
+To download the latest commit from the repository and start the installer again:
+
+```bash
+cd /opt/deployU26.04
+sudo git fetch --prune origin
+sudo git reset --hard origin/HEAD
+sudo bash -n start.sh
+sudo chmod 700 start.sh
+sudo ./start.sh
+```
+
+`git reset --hard` removes uncommitted changes inside `/opt/deployU26.04`. Do not use it if that directory contains local modifications that must be preserved.
+
+
+## Project identifier and Git directory handling
+
+The project identifier accepts a normal identifier or a domain name. Characters that are unsafe in service names and configuration filenames are normalized automatically:
+
+```text
+soptykzlotno.pl -> soptykzlotno-pl
+My_Project -> my-project
+```
+
+When Git is selected, the installer asks for the repository URL before the project details and derives the application directory from the repository name. It does **not** ask for a separate application folder.
+
+For example:
+
+```text
+Repository: git@github.com:owner/site-folder.git
+Directory:  /var/www/site-folder
+```
+
+Without Git, the application directory can still be entered manually.
+
+## Automatic web-root detection
+
+After cloning the repository and running any selected frontend build, QuickDeploy detects the directory that should be exposed by Nginx, Apache, or Caddy.
+
+The detection checks, in order where appropriate:
+
+```text
+public/
+dist/
+build/
+out/
+web/
+public_html/
+project root
+```
+
+Laravel uses `public/`. A compiled frontend can use `dist/`, `build/`, or `out/`. A plain HTML/JavaScript project containing `index.html` in the repository root is served directly from the project root.
+
+The detected path is included in the log and final credentials report. Hidden files such as `.git` and `.env` are blocked by the generated web-server configuration.
+
+## Loading a saved configuration
+
+QuickDeploy stores the completed questionnaire in:
+
+```text
+/root/quickdeploy/<project-id>/answers.env
+```
+
+When the installer is started again and saved configurations exist, it asks whether to:
+
+- load a saved configuration; or
+- start a new configuration from the beginning.
+
+After selecting a saved configuration, the installer displays its summary and asks for confirmation before installation. Choosing **No** returns to a fresh questionnaire. Saved configuration files are root-owned and use permission mode `600`.
 
 ## Available components
 
@@ -54,7 +171,7 @@ The deployment key is separate from the administrator key used to sign in to the
 
 ## Generated files
 
-For a project identifier such as `my-app`, the main generated files are:
+For a normalized project identifier such as `my-app`, the main generated files are:
 
 ```text
 /root/quickdeploy/my-app/credentials.txt
@@ -64,7 +181,7 @@ For a project identifier such as `my-app`, the main generated files are:
 /usr/local/sbin/quickdeploy-backup-my-app
 ```
 
-The credentials report and saved answers use permissions `600`, while their directory uses `700`. The report contains generated usernames, passwords, ports, paths, Reverb credentials, and the public deployment key.
+The credentials report and saved answers use permissions `600`, while their directory uses `700`. The report contains generated usernames, passwords, ports, application path, detected web root, Reverb credentials, and the public deployment key.
 
 The report is not encrypted. It is protected by filesystem permissions and is intended to be readable only by root.
 
@@ -100,7 +217,7 @@ Backup files are stored under:
 
 ## Limitations
 
-- One run configures one project. Run the installer again with a different identifier, directory, and domain for another application.
+- One run configures one project. Run the installer again and choose a saved configuration or start a new one for another application.
 - A Laravel project must already exist in a Git repository. The installer does not create a new Laravel application from scratch.
 - Automatic deployment uses scheduled Git polling, not webhooks.
 - WordPress and Docker are not installed.
@@ -121,6 +238,10 @@ The English script preserves the installation logic of the Polish version. The f
 
 - Bash syntax validation with `bash -n`;
 - verification that the installer UI, reports, generated placeholder pages, deployment messages, and SSH finalization messages are in English;
-- verification that the English ZIP contains only the English README and English shell script.
+- project identifier normalization tests, including domain-style input;
+- Git repository-name to application-directory tests;
+- automatic web-root tests for project root, `dist/`, and `public/`;
+- saved configuration write/read and selected-component restoration tests;
+- verification that the ZIP contains only `README.md` and `start.sh`.
 
 The installer performs privileged and potentially destructive system changes. Use it on a fresh server or after taking a recoverable snapshot.

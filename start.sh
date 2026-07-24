@@ -6,9 +6,10 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-SCRIPT_VERSION="0.1.0"
+SCRIPT_VERSION="0.2.0"
 PROGRAM="QuickDeploy Ubuntu 26.04"
 STATE_ROOT="/root/quickdeploy"
+CONFIG_SCHEMA_VERSION="2"
 LOG_FILE="/var/log/quickdeploy.log"
 
 mkdir -p "$STATE_ROOT"
@@ -121,7 +122,28 @@ ui_textbox_content() {
 }
 
 validate_slug() {
-    [[ $1 =~ ^[a-z][a-z0-9-]{1,30}$ ]]
+    [[ $1 =~ ^[a-z][a-z0-9-]{0,62}$ ]]
+}
+
+normalize_project_slug() {
+    local value=${1,,}
+    value=${value#http://}
+    value=${value#https://}
+    value=${value%%/*}
+    value=${value%.git}
+    value=$(sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//' <<<"$value")
+    [[ -n $value ]] || value="project"
+    [[ $value =~ ^[a-z] ]] || value="project-$value"
+    value=${value:0:63}
+    value=${value%-}
+    printf '%s' "$value"
+}
+
+git_repository_name() {
+    local value=${1%/}
+    value=${value##*/}
+    value=${value%.git}
+    normalize_project_slug "$value"
 }
 
 validate_unix_user() {
@@ -399,17 +421,28 @@ collect_components() {
 }
 
 collect_project() {
-    PROJECT_SLUG=$(ui_input "Project identifier (lowercase letters, digits, and hyphens):" "my-app")
-    validate_slug "$PROJECT_SLUG" || die "Invalid project identifier."
+    local project_default="my-app" repository_folder="" project_input=""
+
+    GIT_REPO=${GIT_REPO:-}
+    if selected GIT; then
+        GIT_REPO=$(ui_input "Git repository URL (for an SSH key, use git@host:owner/repo.git):" "$GIT_REPO")
+        [[ -n $GIT_REPO ]] || die "The repository URL is required."
+        repository_folder=$(git_repository_name "$GIT_REPO")
+        validate_slug "$repository_folder" || die "Could not derive a safe project directory from the repository URL."
+        project_default=$repository_folder
+    fi
+
+    project_input=$(ui_input "Project identifier or domain. Dots, spaces, and underscores are converted to hyphens:" "$project_default")
+    PROJECT_SLUG=$(normalize_project_slug "$project_input")
+    validate_slug "$PROJECT_SLUG" || die "Invalid project identifier after normalization."
+
+    if [[ ${project_input,,} != "$PROJECT_SLUG" ]]; then
+        ui_msg "The project identifier will be stored as: $PROJECT_SLUG"
+    fi
 
     PROJECT_NAME=$(ui_input "Human-readable project name:" "$PROJECT_SLUG")
 
-    APP_TYPE=$(ui_menu "Application type to deploy:" \
-        "laravel" "Laravel / PHP + optional Node frontend" \
-        "php" "Standard PHP application" \
-        "node" "Node.js application behind a reverse proxy" \
-        "static" "Static website / SPA" \
-        "none" "Services only, without an application")
+    APP_TYPE=$(ui_menu "Application type to deploy:"         "laravel" "Laravel / PHP + optional Node frontend"         "php" "Standard PHP application"         "node" "Node.js application behind a reverse proxy"         "static" "Static HTML/JavaScript website or SPA"         "none" "Services only, without an application")
 
     if [[ $APP_TYPE == "laravel" ]]; then
         set_selected PHP
@@ -431,9 +464,16 @@ collect_project() {
     validate_unix_user "$DEPLOY_USER" || die "Invalid system username."
     [[ $DEPLOY_USER != "root" ]] || die "The deployment user cannot be root."
 
-    APP_PATH=$(ui_input "Application directory (must be an absolute path without spaces):" "/var/www/$PROJECT_SLUG")
-    [[ $APP_PATH =~ ^/[A-Za-z0-9._/-]+$ && $APP_PATH != "/" && $APP_PATH != *"/../"* && $APP_PATH != */.. ]] \
-        || die "The application directory contains invalid characters or a '..' path segment."
+    if selected GIT; then
+        APP_PATH="/var/www/$repository_folder"
+        ui_msg "The application directory was derived automatically from the Git repository:
+
+$APP_PATH"
+    else
+        APP_PATH=$(ui_input "Application directory (must be an absolute path without spaces):" "/var/www/$PROJECT_SLUG")
+    fi
+
+    [[ $APP_PATH =~ ^/[A-Za-z0-9._/-]+$ && $APP_PATH != "/" && $APP_PATH != *"/../"* && $APP_PATH != */.. ]]         || die "The application directory contains invalid characters or a '..' path segment."
 }
 
 collect_network_and_domain() {
@@ -578,7 +618,7 @@ collect_node() {
 }
 
 collect_git() {
-    GIT_REPO=""
+    GIT_REPO=${GIT_REPO:-}
     GIT_BRANCH=""
     GIT_PROVIDER="none"
     GIT_HOST=""
@@ -593,8 +633,10 @@ collect_git() {
     GIT_SSH_PASSPHRASE=""
 
     if selected GIT; then
-        GIT_REPO=$(ui_input "Git repository URL (for an SSH key, use git@host:owner/repo.git):" "")
-        [[ -n $GIT_REPO ]] || die "The repository URL is required."
+        if [[ -z $GIT_REPO ]]; then
+            GIT_REPO=$(ui_input "Git repository URL (for an SSH key, use git@host:owner/repo.git):" "")
+            [[ -n $GIT_REPO ]] || die "The repository URL is required."
+        fi
         GIT_BRANCH=$(ui_input "Deployment branch:" "main")
         [[ $GIT_BRANCH =~ ^[A-Za-z0-9._/-]+$ && $GIT_BRANCH != -* ]] || die "Invalid branch name."
         ui_yesno "Clone the project during this installation?" yes && GIT_CLONE_NOW=1 || true
@@ -887,6 +929,7 @@ Application type:        $APP_TYPE
 Components:           $components
 Deployment user:    $DEPLOY_USER
 Directory:              $APP_PATH
+Web root:               ${WEB_ROOT_PATH:-automatic detection after checkout}
 Domain:               ${DOMAIN:-none; IP only}
 Aliases:               ${DOMAIN_ALIASES:-none}
 Public DNS IP:     $PUBLIC_IP
@@ -915,8 +958,9 @@ save_answers() {
     ANSWERS_FILE="$RUN_DIR/answers.env"
     {
         printf '# QuickDeploy %s — configuration generated %s\n' "$SCRIPT_VERSION" "$(date -Is)"
+        printf 'CONFIG_SCHEMA_VERSION=%q\n' "$CONFIG_SCHEMA_VERSION"
         local name
-        for name in PROJECT_SLUG PROJECT_NAME APP_TYPE DEPLOY_USER APP_PATH DOMAIN_MODE DOMAIN DOMAIN_ALIASES PUBLIC_IP BIND_IP LOCAL_IPV6S WEB_SERVER DB_ENGINE DB_NAME DB_USER DB_PASSWORD PHP_VERSION PHP_UPSTREAM_LATEST NODE_VERSION NODE_RECOMMENDED NODE_LATEST GIT_REPO GIT_BRANCH GIT_PROVIDER GIT_HOST GIT_SSH_USER GIT_SSH_PORT GIT_KEY_PATH GIT_CLONE_NOW GIT_RUN_MIGRATIONS GIT_RUN_BUILD GIT_DEPLOY_TRIGGER GIT_POLL_MINUTES PROCESS_MANAGER NODE_PORT NODE_START_COMMAND QUEUE_WORKERS QUEUE_NAMES QUEUE_TRIES QUEUE_TIMEOUT REVERB_DOMAIN REVERB_PORT REVERB_APP_ID REVERB_APP_KEY REVERB_APP_SECRET SSL_EMAIL CURRENT_SSH_PORTS SSH_NEW_PORT SSH_ADMIN_USER SSH_ADMIN_PUBLIC_KEY SSH_PASSWORD_AUTH SSH_ROOT_LOGIN SSH_ADMIN_PASSWORD UFW_EXTRA_PORTS CRON_EXPRESSION CRON_COMMAND BACKUP_SCHEDULE BACKUP_TIME BACKUP_RETENTION_DAYS BACKUP_INCLUDE_FILES; do
+        for name in PROJECT_SLUG PROJECT_NAME APP_TYPE DEPLOY_USER APP_PATH WEB_ROOT_PATH DOMAIN_MODE DOMAIN DOMAIN_ALIASES PUBLIC_IP BIND_IP LOCAL_IPV6S WEB_SERVER DB_ENGINE DB_NAME DB_USER DB_PASSWORD PHP_VERSION PHP_BIN PHP_FPM_SOCKET PHP_UPSTREAM_LATEST NODE_VERSION NODE_PREFIX NODE_BIN NPM_BIN NODE_RECOMMENDED NODE_LATEST GIT_REPO GIT_BRANCH GIT_PROVIDER GIT_HOST GIT_SSH_USER GIT_SSH_PORT GIT_KEY_PATH GIT_CLONE_NOW GIT_RUN_MIGRATIONS GIT_RUN_BUILD GIT_DEPLOY_TRIGGER GIT_POLL_MINUTES GIT_SSH_PASSPHRASE PROCESS_MANAGER NODE_PORT NODE_START_COMMAND QUEUE_WORKERS QUEUE_NAMES QUEUE_TRIES QUEUE_TIMEOUT REVERB_DOMAIN REVERB_PORT REVERB_APP_ID REVERB_APP_KEY REVERB_APP_SECRET SSL_EMAIL CURRENT_SSH_PORTS SSH_NEW_PORT SSH_ADMIN_USER SSH_ADMIN_PUBLIC_KEY SSH_PASSWORD_AUTH SSH_ROOT_LOGIN SSH_ADMIN_PASSWORD UFW_EXTRA_PORTS CRON_EXPRESSION CRON_COMMAND BACKUP_SCHEDULE BACKUP_TIME BACKUP_RETENTION_DAYS BACKUP_INCLUDE_FILES; do
             printf '%s=%q\n' "$name" "${!name:-}"
         done
         for name in "${!SELECTED[@]}"; do
@@ -924,6 +968,106 @@ save_answers() {
         done
     } >"$ANSWERS_FILE"
     chmod 600 "$ANSWERS_FILE"
+}
+
+saved_config_files() {
+    find "$STATE_ROOT" -mindepth 2 -maxdepth 2 -type f -name answers.env -print 2>/dev/null | sort
+}
+
+choose_saved_config() {
+    local -a files=() menu_items=()
+    local file slug modified choice index
+    mapfile -t files < <(saved_config_files)
+    ((${#files[@]} > 0)) || return 1
+
+    for file in "${files[@]}"; do
+        slug=$(basename "$(dirname "$file")")
+        modified=$(date -r "$file" '+%F %H:%M' 2>/dev/null || printf 'unknown date')
+        menu_items+=("$slug" "Saved $modified")
+    done
+
+    choice=$(ui_menu "Select a saved QuickDeploy configuration:" "${menu_items[@]}")
+    for index in "${!files[@]}"; do
+        if [[ $(basename "$(dirname "${files[$index]}")") == "$choice" ]]; then
+            printf '%s' "${files[$index]}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+load_saved_answers() {
+    local file=$1 key component
+    [[ -f $file ]] || die "Saved configuration does not exist: $file"
+    [[ $(stat -c '%U' "$file") == root ]] || die "Saved configuration must be owned by root: $file"
+
+    declare -gA SELECTED=()
+    # The file is generated by QuickDeploy, owned by root, and stored with mode 600.
+    # shellcheck disable=SC1090
+    source "$file"
+
+    while IFS= read -r key; do
+        component=${key#SELECTED_}
+        if [[ ${!key:-0} == 1 ]]; then
+            SELECTED[$component]=1
+        fi
+        unset "$key"
+    done < <(grep -oE '^SELECTED_[A-Z0-9_]+' "$file" 2>/dev/null || true)
+
+    validate_slug "${PROJECT_SLUG:-}" || die "The saved configuration has an invalid project identifier."
+    [[ ${APP_PATH:-} =~ ^/[A-Za-z0-9._/-]+$ && $APP_PATH != "/" ]] || die "The saved configuration has an invalid application directory."
+    validate_unix_user "${DEPLOY_USER:-}" || die "The saved configuration has an invalid deployment user."
+
+    WEB_ROOT_PATH=${WEB_ROOT_PATH:-}
+    GIT_SSH_PASSPHRASE=${GIT_SSH_PASSPHRASE:-}
+    PHP_BIN=${PHP_BIN:-}
+    PHP_FPM_SOCKET=${PHP_FPM_SOCKET:-}
+    NODE_PREFIX=${NODE_PREFIX:-}
+    NODE_BIN=${NODE_BIN:-}
+    NPM_BIN=${NPM_BIN:-}
+
+    if [[ -n ${PHP_VERSION:-} ]]; then
+        PHP_BIN=${PHP_BIN:-/usr/bin/php${PHP_VERSION}}
+        PHP_FPM_SOCKET=${PHP_FPM_SOCKET:-/run/php/php${PHP_VERSION}-fpm.sock}
+    fi
+    if [[ -n ${NODE_VERSION:-} && -z $NODE_PREFIX ]]; then
+        local node_arch
+        case "$(uname -m)" in
+            x86_64) node_arch="x64" ;;
+            aarch64|arm64) node_arch="arm64" ;;
+            *) die "Unsupported architecture for the saved Node.js configuration: $(uname -m)" ;;
+        esac
+        NODE_PREFIX="/opt/nodejs/node-v${NODE_VERSION}-linux-${node_arch}"
+        NODE_BIN="$NODE_PREFIX/bin/node"
+        NPM_BIN="$NODE_PREFIX/bin/npm"
+    fi
+
+    RUN_DIR=$(dirname "$file")
+    ANSWERS_FILE=$file
+    log "Loaded saved configuration: $file"
+}
+
+prepare_configuration() {
+    local -a configs=()
+    local mode saved summary
+    mapfile -t configs < <(saved_config_files)
+
+    if ((${#configs[@]} > 0)); then
+        mode=$(ui_menu "Saved QuickDeploy configurations were found. What should the installer do?" \
+            "load" "Load a saved configuration" \
+            "new" "Start a new configuration")
+        if [[ $mode == "load" ]]; then
+            saved=$(choose_saved_config) || die "No saved configuration was selected."
+            load_saved_answers "$saved"
+            summary=$(summary_text)
+            ui_textbox_content "Loaded configuration" "$summary"
+            ui_yesno "Use this saved configuration and start installation? Choose No to return and start a new configuration." no && return 0
+        fi
+    fi
+
+    GIT_REPO=""
+    WEB_ROOT_PATH=""
+    collect_all
 }
 
 collect_all() {
@@ -1421,22 +1565,41 @@ configure_application() {
         fi
     fi
 
+    if [[ $APP_TYPE != "laravel" && $APP_TYPE != "node" && -f "$APP_PATH/package.json" ]] && selected NODE; then
+        if selected PNPM; then
+            sudo -u "$DEPLOY_USER" -H env HOME="/home/$DEPLOY_USER" PATH="$NODE_PREFIX/bin:/usr/bin:/bin" bash -c "cd $(shell_quote "$APP_PATH") && pnpm install --frozen-lockfile || pnpm install" >>"$LOG_FILE" 2>&1
+            if ((GIT_RUN_BUILD == 1)); then
+                sudo -u "$DEPLOY_USER" -H env HOME="/home/$DEPLOY_USER" PATH="$NODE_PREFIX/bin:/usr/bin:/bin" bash -c "cd $(shell_quote "$APP_PATH") && pnpm run build" >>"$LOG_FILE" 2>&1
+            fi
+        else
+            sudo -u "$DEPLOY_USER" -H env HOME="/home/$DEPLOY_USER" PATH="$NODE_PREFIX/bin:/usr/bin:/bin" bash -c "cd $(shell_quote "$APP_PATH") && npm ci || npm install" >>"$LOG_FILE" 2>&1
+            if ((GIT_RUN_BUILD == 1)); then
+                sudo -u "$DEPLOY_USER" -H env HOME="/home/$DEPLOY_USER" PATH="$NODE_PREFIX/bin:/usr/bin:/bin" bash -c "cd $(shell_quote "$APP_PATH") && npm run build" >>"$LOG_FILE" 2>&1
+            fi
+        fi
+    fi
+
+    detect_web_root
     normalize_permissions
 }
 
 normalize_permissions() {
     [[ -d $APP_PATH ]] || return 0
+    local served_root
+    served_root=$(web_root)
+
     chown -R "$DEPLOY_USER:www-data" "$APP_PATH"
     find "$APP_PATH" -type d -exec chmod 750 {} +
     find "$APP_PATH" -type f -exec chmod 640 {} +
-    if [[ -d "$APP_PATH/public" ]]; then
-        find "$APP_PATH/public" -type d -exec chmod 755 {} +
-        find "$APP_PATH/public" -type f -exec chmod 644 {} +
-    elif [[ $APP_TYPE == "php" || $APP_TYPE == "static" ]]; then
-        find "$APP_PATH" -type d -exec chmod 755 {} +
-        find "$APP_PATH" -type f -exec chmod 644 {} +
+
+    if [[ -d $served_root ]]; then
+        find "$served_root"             \( -path "$APP_PATH/.git" -o -path "$APP_PATH/node_modules" -o -path "$APP_PATH/vendor" \) -prune -o             -type d -exec chmod 755 {} +
+        find "$served_root"             \( -path "$APP_PATH/.git" -o -path "$APP_PATH/node_modules" -o -path "$APP_PATH/vendor" \) -prune -o             -type f -exec chmod 644 {} +
     fi
+
     [[ -f "$APP_PATH/.env" ]] && chmod 640 "$APP_PATH/.env"
+    [[ -d "$APP_PATH/.git" ]] && chmod -R go-rwx "$APP_PATH/.git"
+
     if [[ $APP_TYPE == "laravel" ]]; then
         install -d -o "$DEPLOY_USER" -g www-data -m 2770 "$APP_PATH/storage" "$APP_PATH/bootstrap/cache"
         chmod -R g+rwX "$APP_PATH/storage" "$APP_PATH/bootstrap/cache"
@@ -1445,12 +1608,40 @@ normalize_permissions() {
     fi
 }
 
-web_root() {
-    if [[ $APP_TYPE == "laravel" && -d "$APP_PATH/public" ]]; then
-        printf '%s/public' "$APP_PATH"
-    else
-        printf '%s' "$APP_PATH"
+
+detect_web_root() {
+    WEB_ROOT_PATH="$APP_PATH"
+
+    if [[ $APP_TYPE == "node" || $APP_TYPE == "none" ]]; then
+        return 0
     fi
+
+    if [[ $APP_TYPE == "laravel" && -f "$APP_PATH/public/index.php" ]]; then
+        WEB_ROOT_PATH="$APP_PATH/public"
+    elif [[ -f "$APP_PATH/dist/index.html" ]]; then
+        WEB_ROOT_PATH="$APP_PATH/dist"
+    elif [[ -f "$APP_PATH/build/index.html" ]]; then
+        WEB_ROOT_PATH="$APP_PATH/build"
+    elif [[ -f "$APP_PATH/out/index.html" ]]; then
+        WEB_ROOT_PATH="$APP_PATH/out"
+    elif [[ -f "$APP_PATH/public/index.php" || -f "$APP_PATH/public/index.html" ]]; then
+        WEB_ROOT_PATH="$APP_PATH/public"
+    elif [[ -f "$APP_PATH/web/index.php" || -f "$APP_PATH/web/index.html" ]]; then
+        WEB_ROOT_PATH="$APP_PATH/web"
+    elif [[ -f "$APP_PATH/public_html/index.php" || -f "$APP_PATH/public_html/index.html" ]]; then
+        WEB_ROOT_PATH="$APP_PATH/public_html"
+    elif [[ -f "$APP_PATH/index.php" || -f "$APP_PATH/index.html" ]]; then
+        WEB_ROOT_PATH="$APP_PATH"
+    fi
+
+    log "Detected web root: $WEB_ROOT_PATH"
+}
+
+web_root() {
+    if [[ -z ${WEB_ROOT_PATH:-} || ! -d ${WEB_ROOT_PATH:-} ]]; then
+        detect_web_root
+    fi
+    printf '%s' "$WEB_ROOT_PATH"
 }
 
 server_names_nginx() {
@@ -1583,6 +1774,9 @@ EOF
         AllowOverride All
         Require all granted
         DirectoryIndex index.php index.html
+        <FilesMatch "^\.">
+            Require all denied
+        </FilesMatch>
     </Directory>
     ErrorLog \${APACHE_LOG_DIR}/${PROJECT_SLUG}-error.log
     CustomLog \${APACHE_LOG_DIR}/${PROJECT_SLUG}-access.log combined
@@ -1649,9 +1843,9 @@ configure_caddy() {
     if [[ $APP_TYPE == "node" ]]; then
         block+="    reverse_proxy 127.0.0.1:$NODE_PORT\n"
     elif [[ $APP_TYPE == "php" || $APP_TYPE == "laravel" ]]; then
-        block+="    root * $root\n    encode zstd gzip\n    php_fastcgi unix/$PHP_FPM_SOCKET\n    file_server\n"
+        block+="    root * $root\n    encode zstd gzip\n    @hidden path /.git/* /.env /.env.* /.ht*\n    respond @hidden 404\n    php_fastcgi unix/$PHP_FPM_SOCKET\n    file_server\n"
     else
-        block+="    root * $root\n    encode zstd gzip\n    file_server\n"
+        block+="    root * $root\n    encode zstd gzip\n    @hidden path /.git/* /.env /.env.* /.ht*\n    respond @hidden 404\n    file_server\n"
     fi
     block+="}\n"
 
@@ -2216,6 +2410,7 @@ create_credentials_report() {
         printf '  Identifier: %s\n' "$PROJECT_SLUG"
         printf '  Type: %s\n' "$APP_TYPE"
         printf '  Directory: %s\n' "$APP_PATH"
+        printf '  Web root: %s\n' "$(web_root)"
         printf '  Deployment user: %s (no system password unless one was set manually)\n' "$DEPLOY_USER"
         printf '  Domain: %s\n' "${DOMAIN:-none}"
         printf '  Aliases: %s\n' "${DOMAIN_ALIASES:-none}"
@@ -2359,7 +2554,7 @@ main() {
     require_ubuntu_2604
     bootstrap_ui
     ui_msg "QuickDeploy will first collect all selections and required data. Installation will begin only after displaying the complete summary.\n\nVersion: $SCRIPT_VERSION"
-    collect_all
+    prepare_configuration
     install_all
     local final
     final="Installation completed.\n\nReport containing usernames and passwords:\n$CREDENTIALS_REPORT\n\nSaved installer answers:\n$ANSWERS_FILE\n\nLog:\n$LOG_FILE"
