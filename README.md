@@ -5,8 +5,8 @@ QuickDeploy is an interactive application-stack installer for a fresh Ubuntu Ser
 ## Running the installer
 
 ```bash
-chmod +x ubuntu2604_quickdeploy_en.sh
-sudo ./ubuntu2604_quickdeploy_en.sh
+chmod +x start.sh
+sudo ./start.sh
 ```
 
 The script intentionally refuses to run on Ubuntu versions other than 26.04.
