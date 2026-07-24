@@ -2,7 +2,7 @@
 
 QuickDeploy is an interactive application-stack installer for a fresh Ubuntu Server 26.04 LTS system. It first collects every selection and required value, displays a complete summary, and starts installation only after confirmation.
 
-Version 0.2 adds automatic Git project-directory naming, project identifier normalization, automatic web-root detection, and saved-configuration loading on later runs.
+Version 0.3 adds Back navigation throughout the questionnaire and a dedicated reverse-proxy mode for servers located behind Nginx Proxy Manager or another LAN proxy. Version 0.2 added automatic Git project-directory naming, project identifier normalization, automatic web-root detection, and saved-configuration loading.
 
 ## Running the installer
 
@@ -73,6 +73,13 @@ sudo ./start.sh
 `git reset --hard` removes uncommitted changes inside `/opt/deployU26.04`. Do not use it if that directory contains local modifications that must be preserved.
 
 
+
+## Questionnaire navigation
+
+Every questionnaire input, menu, checklist, and decision screen includes a **Back** option. Back returns to the previous logical section instead of terminating the installer. The final summary also allows returning to the last section before installation starts.
+
+The questionnaire sections are: components, project, network/domain, web server, database, PHP, Node.js, Git, runtime processes, HTTPS, security, and cron/backups.
+
 ## Project identifier and Git directory handling
 
 The project identifier accepts a normal identifier or a domain name. Characters that are unsafe in service names and configuration filenames are normalized automatically:
@@ -126,7 +133,7 @@ When the installer is started again and saved configurations exist, it asks whet
 - load a saved configuration; or
 - start a new configuration from the beginning.
 
-After selecting a saved configuration, the installer displays its summary and asks for confirmation before installation. Choosing **No** returns to a fresh questionnaire. Saved configuration files are root-owned and use permission mode `600`.
+After selecting a saved configuration, the installer displays its summary and lets you install it, start a new questionnaire, or return to the saved-profile list. Saved configuration files are root-owned and use permission mode `600`.
 
 ## Available components
 
@@ -139,21 +146,41 @@ You can configure:
 - Node.js using a dynamically retrieved list of supported release lines, including the recommended LTS and latest Current release;
 - pnpm, Composer, Redis, and Laravel Reverb;
 - UFW, Fail2ban, SSH hardening, cron, Laravel queues, and systemd or Supervisor;
-- HTTPS through Certbot or automatic TLS with Caddy;
+- local HTTPS through Certbot or automatic TLS with Caddy in direct mode;
 - file and database backups with retention settings;
 - Git cloning and either manual deployment or scheduled polling for new commits.
 
-## Domain and IP address handling
+## Network, domain, and reverse-proxy modes
 
-The installer asks separately for:
+QuickDeploy first asks how the server is reached:
 
-- the public IPv4 address used by the domain DNS record, either detected automatically or entered manually;
-- the local bind address, using all interfaces, a detected interface address, or a manually entered address;
-- the primary domain, optional aliases, and a separate domain for Laravel Reverb.
+1. **Direct Internet mode** — the domain points to this server. QuickDeploy asks for the public IPv4 address and local bind address. If local HTTPS is selected, it verifies DNS A/AAAA records before requesting a certificate.
+2. **Reverse-proxy / Nginx Proxy Manager mode** — the application server is a backend on the LAN. QuickDeploy does not require a public IP, disables local certificate installation, and asks for:
+   - the backend LAN bind address;
+   - the Nginx Proxy Manager or reverse-proxy IPv4 address;
+   - the public domain and optional aliases;
+   - whether the public-facing protocol at the proxy is HTTPS or HTTP.
 
-Before requesting a certificate, the installer verifies DNS A and AAAA records. The A record must include the selected public IPv4 address. Every AAAA record must match a global IPv6 address assigned locally to the server.
+In reverse-proxy mode, the generated web server listens on HTTP port 80 at the selected backend address. HTTPS terminates at Nginx Proxy Manager. The final report prints the backend target in this form:
 
-This distinction is important on servers behind NAT, where the public IP address may not be assigned directly to a local interface.
+```text
+http://<backend-lan-ip>:80
+```
+
+When UFW is enabled and a reverse-proxy IP was supplied, QuickDeploy allows backend HTTP only from that proxy address. Port 443 is not opened on the application server.
+
+For Nginx Proxy Manager, create a Proxy Host with:
+
+```text
+Domain Names:    the domain entered in QuickDeploy
+Scheme:          http
+Forward Host/IP: the backend LAN IP from the QuickDeploy report
+Forward Port:    80
+Websockets:      enabled for Node.js or Laravel Reverb
+SSL:             configured only in Nginx Proxy Manager
+```
+
+Nginx, Apache, and Caddy backend configurations preserve trusted forwarded information when a reverse-proxy IP is provided. Nginx is the recommended backend choice behind Nginx Proxy Manager.
 
 ## SSH deployment key for Bitbucket, GitHub, or GitLab
 
@@ -217,7 +244,7 @@ Backup files are stored under:
 
 ## Limitations
 
-- One run configures one project. Run the installer again and choose a saved configuration or start a new one for another application.
+- One run configures one project. Run the installer again and choose a saved configuration or start a new one for another application. The questionnaire supports Back navigation before installation starts.
 - A Laravel project must already exist in a Git repository. The installer does not create a new Laravel application from scratch.
 - Automatic deployment uses scheduled Git polling, not webhooks.
 - WordPress and Docker are not installed.
@@ -228,7 +255,7 @@ Backup files are stored under:
 
 Run the installer first on a fresh VPS or after creating a server snapshot. Ensure the server has outbound access to Ubuntu repositories, nodejs.org, Composer, and the selected Git provider.
 
-For HTTPS, DNS records must already point to the server, and inbound ports 80 and 443 must not be blocked by the hosting provider firewall, cloud security rules, NAT configuration, or upstream network controls.
+For direct-mode HTTPS, DNS records must already point to the server, and inbound ports 80 and 443 must not be blocked. In reverse-proxy mode, configure the public certificate and domain routing on Nginx Proxy Manager; the application server only needs backend HTTP reachability from the proxy.
 
 Review the final summary carefully before confirming installation. Store the generated credentials report securely and remove obsolete copies after transferring the required credentials to a password manager.
 
@@ -242,6 +269,8 @@ The English script preserves the installation logic of the Polish version. The f
 - Git repository-name to application-directory tests;
 - automatic web-root tests for project root, `dist/`, and `public/`;
 - saved configuration write/read and selected-component restoration tests;
+- Back-navigation state-machine tests, including returning from the project section to components;
+- reverse-proxy questionnaire tests confirming no public IP requirement and automatic local-SSL removal;
 - verification that the ZIP contains only `README.md` and `start.sh`.
 
 The installer performs privileged and potentially destructive system changes. Use it on a fresh server or after taking a recoverable snapshot.

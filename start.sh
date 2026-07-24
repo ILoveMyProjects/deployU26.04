@@ -6,10 +6,10 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-SCRIPT_VERSION="0.2.0"
+SCRIPT_VERSION="0.3.0"
 PROGRAM="QuickDeploy Ubuntu 26.04"
 STATE_ROOT="/root/quickdeploy"
-CONFIG_SCHEMA_VERSION="2"
+CONFIG_SCHEMA_VERSION="3"
 LOG_FILE="/var/log/quickdeploy.log"
 
 mkdir -p "$STATE_ROOT"
@@ -80,18 +80,24 @@ ui_yesno() {
     whiptail "${args[@]}"
 }
 
+# Questionnaire dialogs use a visible Back button. Return code 10 means
+# "go to the previous questionnaire section" and is handled by collect_all().
 ui_input() {
     local text=$1
     local default=${2:-}
     local value
-    value=$(whiptail --title "$PROGRAM" --inputbox "$text" 20 78 "$default" 3>&1 1>&2 2>&3) || die "Configuration was cancelled."
+    if ! value=$(whiptail --title "$PROGRAM" --ok-button "Next" --cancel-button "Back" --inputbox "$text" 20 78 "$default" 3>&1 1>&2 2>&3); then
+        return 10
+    fi
     printf '%s' "$value"
 }
 
 ui_password() {
     local text=$1
     local value
-    value=$(whiptail --title "$PROGRAM" --passwordbox "$text" 20 78 3>&1 1>&2 2>&3) || die "Configuration was cancelled."
+    if ! value=$(whiptail --title "$PROGRAM" --ok-button "Next" --cancel-button "Back" --passwordbox "$text" 20 78 3>&1 1>&2 2>&3); then
+        return 10
+    fi
     printf '%s' "$value"
 }
 
@@ -99,7 +105,9 @@ ui_menu() {
     local text=$1
     shift
     local value
-    value=$(whiptail --title "$PROGRAM" --menu "$text" 24 90 14 "$@" 3>&1 1>&2 2>&3) || die "Configuration was cancelled."
+    if ! value=$(whiptail --title "$PROGRAM" --ok-button "Next" --cancel-button "Back" --menu "$text" 24 90 14 "$@" 3>&1 1>&2 2>&3); then
+        return 10
+    fi
     printf '%s' "$value"
 }
 
@@ -107,8 +115,27 @@ ui_checklist() {
     local text=$1
     shift
     local value
-    value=$(whiptail --title "$PROGRAM" --separate-output --checklist "$text" 28 96 18 "$@" 3>&1 1>&2 2>&3) || die "Configuration was cancelled."
+    if ! value=$(whiptail --title "$PROGRAM" --ok-button "Next" --cancel-button "Back" --separate-output --checklist "$text" 28 96 18 "$@" 3>&1 1>&2 2>&3); then
+        return 10
+    fi
     printf '%s\n' "$value"
+}
+
+ui_decision() {
+    local text=$1
+    local default=${2:-yes}
+    local -a items
+    if [[ $default == "no" ]]; then
+        items=("no" "No" "yes" "Yes" "back" "Back to the previous section")
+    else
+        items=("yes" "Yes" "no" "No" "back" "Back to the previous section")
+    fi
+    local value
+    if ! value=$(whiptail --title "$PROGRAM" --ok-button "Select" --cancel-button "Back" --menu "$text" 22 86 8 "${items[@]}" 3>&1 1>&2 2>&3); then
+        return 10
+    fi
+    [[ $value != "back" ]] || return 10
+    printf '%s' "$value"
 }
 
 ui_textbox_content() {
@@ -379,7 +406,7 @@ collect_components() {
     declare -gA SELECTED=()
     local raw item
     raw=$(ui_checklist \
-        "Select the components to configure. The installer will first collect all required data, then show a summary, and only then start installation." \
+        "Select the components to configure. Use Back at any later screen to return to the previous section." \
         "WEB" "Web server: Nginx / Apache / Caddy" ON \
         "DATABASE" "Database: MariaDB / MySQL / PostgreSQL" ON \
         "PHP" "PHP-FPM and extensions" ON \
@@ -390,13 +417,13 @@ collect_components() {
         "REVERB" "Laravel Reverb + reverse proxy" OFF \
         "GIT" "Git cloning and automatic deployment" ON \
         "GIT_SSH_KEY" "ED25519 SSH key for Bitbucket/GitHub/GitLab" ON \
-        "SSL" "HTTPS: Let's Encrypt / automatic Caddy TLS" ON \
+        "SSL" "Local HTTPS: Let's Encrypt / automatic Caddy TLS" ON \
         "UFW" "UFW firewall" ON \
         "FAIL2BAN" "Fail2ban" ON \
         "SSH_HARDEN" "Server SSH configuration and hardening" ON \
         "CRON" "Laravel scheduler or custom cron entry" ON \
         "QUEUE" "Laravel queues" OFF \
-        "BACKUPS" "Application and database backups" ON)
+        "BACKUPS" "Application and database backups" ON) || return 10
 
     while IFS= read -r item; do
         [[ -n $item ]] && set_selected "$item"
@@ -406,18 +433,13 @@ collect_components() {
         set_selected PHP
         set_selected COMPOSER
     fi
-    if selected COMPOSER; then
-        set_selected PHP
-    fi
+    selected COMPOSER && set_selected PHP
     if selected REVERB || selected SSL; then
         set_selected WEB
     fi
-    if selected PNPM; then
-        set_selected NODE
-    fi
-    if selected GIT_SSH_KEY; then
-        set_selected GIT
-    fi
+    selected PNPM && set_selected NODE
+    selected GIT_SSH_KEY && set_selected GIT
+    return 0
 }
 
 collect_project() {
@@ -425,14 +447,14 @@ collect_project() {
 
     GIT_REPO=${GIT_REPO:-}
     if selected GIT; then
-        GIT_REPO=$(ui_input "Git repository URL (for an SSH key, use git@host:owner/repo.git):" "$GIT_REPO")
+        GIT_REPO=$(ui_input "Git repository URL (for an SSH key, use git@host:owner/repo.git):" "$GIT_REPO") || return 10
         [[ -n $GIT_REPO ]] || die "The repository URL is required."
         repository_folder=$(git_repository_name "$GIT_REPO")
         validate_slug "$repository_folder" || die "Could not derive a safe project directory from the repository URL."
         project_default=$repository_folder
     fi
 
-    project_input=$(ui_input "Project identifier or domain. Dots, spaces, and underscores are converted to hyphens:" "$project_default")
+    project_input=$(ui_input "Project identifier or domain. Dots, spaces, and underscores are converted to hyphens:" "${PROJECT_SLUG:-$project_default}") || return 10
     PROJECT_SLUG=$(normalize_project_slug "$project_input")
     validate_slug "$PROJECT_SLUG" || die "Invalid project identifier after normalization."
 
@@ -440,9 +462,14 @@ collect_project() {
         ui_msg "The project identifier will be stored as: $PROJECT_SLUG"
     fi
 
-    PROJECT_NAME=$(ui_input "Human-readable project name:" "$PROJECT_SLUG")
+    PROJECT_NAME=$(ui_input "Human-readable project name:" "${PROJECT_NAME:-$PROJECT_SLUG}") || return 10
 
-    APP_TYPE=$(ui_menu "Application type to deploy:"         "laravel" "Laravel / PHP + optional Node frontend"         "php" "Standard PHP application"         "node" "Node.js application behind a reverse proxy"         "static" "Static HTML/JavaScript website or SPA"         "none" "Services only, without an application")
+    APP_TYPE=$(ui_menu "Application type to deploy:" \
+        "laravel" "Laravel / PHP + optional Node frontend" \
+        "php" "Standard PHP application" \
+        "node" "Node.js application behind a reverse proxy" \
+        "static" "Static HTML/JavaScript website or SPA" \
+        "none" "Services only, without an application") || return 10
 
     if [[ $APP_TYPE == "laravel" ]]; then
         set_selected PHP
@@ -460,68 +487,113 @@ collect_project() {
         die "Queues are supported only for Laravel in this installer version."
     fi
 
-    DEPLOY_USER=$(ui_input "Deployment system user:" "deploy")
+    DEPLOY_USER=$(ui_input "Deployment system user:" "${DEPLOY_USER:-deploy}") || return 10
     validate_unix_user "$DEPLOY_USER" || die "Invalid system username."
     [[ $DEPLOY_USER != "root" ]] || die "The deployment user cannot be root."
 
     if selected GIT; then
         APP_PATH="/var/www/$repository_folder"
-        ui_msg "The application directory was derived automatically from the Git repository:
-
-$APP_PATH"
+        ui_msg "The application directory was derived automatically from the Git repository:\n\n$APP_PATH"
     else
-        APP_PATH=$(ui_input "Application directory (must be an absolute path without spaces):" "/var/www/$PROJECT_SLUG")
+        APP_PATH=$(ui_input "Application directory (must be an absolute path without spaces):" "${APP_PATH:-/var/www/$PROJECT_SLUG}") || return 10
     fi
 
-    [[ $APP_PATH =~ ^/[A-Za-z0-9._/-]+$ && $APP_PATH != "/" && $APP_PATH != *"/../"* && $APP_PATH != */.. ]]         || die "The application directory contains invalid characters or a '..' path segment."
+    [[ $APP_PATH =~ ^/[A-Za-z0-9._/-]+$ && $APP_PATH != "/" && $APP_PATH != *"/../"* && $APP_PATH != */.. ]] \
+        || die "The application directory contains invalid characters or a '..' path segment."
+    return 0
 }
 
 collect_network_and_domain() {
-    DETECTED_PUBLIC_IP=$(detect_public_ipv4 || true)
+    DETECTED_PUBLIC_IP=""
     DETECTED_LOCAL_IP=$(detect_local_ipv4 || true)
     LOCAL_IPV6S=$(ip -6 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | sort -u | paste -sd, -) || true
 
-    local public_mode
-    public_mode=$(ui_menu "Public IPv4 address used by the domain DNS. Detected: ${DETECTED_PUBLIC_IP:-none}." \
-        "detected" "Use the automatically detected public IP" \
-        "manual" "Enter the public IP manually")
-    if [[ $public_mode == "detected" ]]; then
-        [[ -n $DETECTED_PUBLIC_IP ]] || die "No public IPv4 address was detected. Select manual mode."
-        PUBLIC_IP=$DETECTED_PUBLIC_IP
-    else
-        PUBLIC_IP=$(ui_input "Enter the public IPv4 address:" "$DETECTED_PUBLIC_IP")
-    fi
-    validate_ipv4 "$PUBLIC_IP" || die "Invalid public IPv4 address."
+    NETWORK_MODE=$(ui_menu "How is this server reached by users?" \
+        "direct" "Directly from the Internet / normal public DNS" \
+        "reverse_proxy" "Behind Nginx Proxy Manager or another reverse proxy on the LAN") || return 10
+
+    PUBLIC_IP=""
+    REVERSE_PROXY_IP=""
+    EXTERNAL_SCHEME="http"
 
     local bind_mode
-    bind_mode=$(ui_menu "Local service bind address. Detected interface address: ${DETECTED_LOCAL_IP:-none}. The public IP may not be assigned locally, for example when using NAT." \
-        "all" "0.0.0.0 — all interfaces (recommended for web services)" \
-        "detected" "Use the detected local address" \
-        "manual" "Enter a local address manually")
-    case "$bind_mode" in
-        all) BIND_IP="0.0.0.0" ;;
-        detected)
-            [[ -n $DETECTED_LOCAL_IP ]] || die "No local IPv4 address was detected."
-            BIND_IP=$DETECTED_LOCAL_IP
-            ;;
-        manual)
-            BIND_IP=$(ui_input "Enter the local IPv4 bind address:" "$DETECTED_LOCAL_IP")
-            validate_ipv4 "$BIND_IP" || die "Invalid local IPv4 address."
-            ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$BIND_IP" || die "Address $BIND_IP is not currently assigned to any local interface."
-            ;;
-    esac
+    if [[ $NETWORK_MODE == "reverse_proxy" ]]; then
+        set_selected WEB
+        if selected SSL; then
+            unset 'SELECTED[SSL]'
+            ui_msg "Local certificate installation has been disabled. The upstream reverse proxy will terminate HTTPS."
+        fi
 
-    DOMAIN_MODE=$(ui_menu "Application access method:" \
-        "domain" "DNS domain" \
-        "ip" "IP address only, without a domain")
+        bind_mode=$(ui_menu "Backend bind address. Detected LAN address: ${DETECTED_LOCAL_IP:-none}. For a reverse proxy on another machine, the detected LAN address is recommended." \
+            "detected" "Use the detected local/LAN address — recommended" \
+            "all" "0.0.0.0 — all interfaces" \
+            "manual" "Enter a local address manually") || return 10
+        case "$bind_mode" in
+            all) BIND_IP="0.0.0.0" ;;
+            detected)
+                [[ -n $DETECTED_LOCAL_IP ]] || die "No local IPv4 address was detected."
+                BIND_IP=$DETECTED_LOCAL_IP
+                ;;
+            manual)
+                BIND_IP=$(ui_input "Enter the local IPv4 bind address:" "$DETECTED_LOCAL_IP") || return 10
+                validate_ipv4 "$BIND_IP" || die "Invalid local IPv4 address."
+                ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$BIND_IP" || die "Address $BIND_IP is not currently assigned to any local interface."
+                ;;
+        esac
+
+        REVERSE_PROXY_IP=$(ui_input "IPv4 address of Nginx Proxy Manager / reverse proxy. Leave empty only if UFW may allow port 80 from any source:" "${REVERSE_PROXY_IP:-}") || return 10
+        if [[ -n $REVERSE_PROXY_IP ]]; then
+            validate_ipv4 "$REVERSE_PROXY_IP" || die "Invalid reverse proxy IPv4 address."
+        fi
+
+        EXTERNAL_SCHEME=$(ui_menu "Public protocol used by the domain at the reverse proxy:" \
+            "https" "HTTPS — recommended; certificate is managed by the proxy" \
+            "http" "HTTP only") || return 10
+        DOMAIN_MODE="domain"
+    else
+        DETECTED_PUBLIC_IP=$(detect_public_ipv4 || true)
+        local public_mode
+        public_mode=$(ui_menu "Public IPv4 address used by the domain DNS. Detected: ${DETECTED_PUBLIC_IP:-none}." \
+            "detected" "Use the automatically detected public IP" \
+            "manual" "Enter the public IP manually") || return 10
+        if [[ $public_mode == "detected" ]]; then
+            [[ -n $DETECTED_PUBLIC_IP ]] || die "No public IPv4 address was detected. Select manual mode."
+            PUBLIC_IP=$DETECTED_PUBLIC_IP
+        else
+            PUBLIC_IP=$(ui_input "Enter the public IPv4 address:" "$DETECTED_PUBLIC_IP") || return 10
+        fi
+        validate_ipv4 "$PUBLIC_IP" || die "Invalid public IPv4 address."
+
+        bind_mode=$(ui_menu "Local service bind address. Detected interface address: ${DETECTED_LOCAL_IP:-none}. The public IP may not be assigned locally, for example when using NAT." \
+            "all" "0.0.0.0 — all interfaces (recommended for web services)" \
+            "detected" "Use the detected local address" \
+            "manual" "Enter a local address manually") || return 10
+        case "$bind_mode" in
+            all) BIND_IP="0.0.0.0" ;;
+            detected)
+                [[ -n $DETECTED_LOCAL_IP ]] || die "No local IPv4 address was detected."
+                BIND_IP=$DETECTED_LOCAL_IP
+                ;;
+            manual)
+                BIND_IP=$(ui_input "Enter the local IPv4 bind address:" "$DETECTED_LOCAL_IP") || return 10
+                validate_ipv4 "$BIND_IP" || die "Invalid local IPv4 address."
+                ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$BIND_IP" || die "Address $BIND_IP is not currently assigned to any local interface."
+                ;;
+        esac
+
+        DOMAIN_MODE=$(ui_menu "Application access method:" \
+            "domain" "DNS domain" \
+            "ip" "IP address only, without a domain") || return 10
+        selected SSL && EXTERNAL_SCHEME="https" || EXTERNAL_SCHEME="http"
+    fi
 
     DOMAIN=""
     DOMAIN_ALIASES=""
     if [[ $DOMAIN_MODE == "domain" ]]; then
-        DOMAIN=$(ui_input "Primary domain, without https:// (for example app.example.com):" "")
+        DOMAIN=$(ui_input "Primary domain, without https:// (for example app.example.com):" "${DOMAIN:-}") || return 10
         DOMAIN=${DOMAIN,,}
         validate_domain "$DOMAIN" || die "Invalid domain."
-        DOMAIN_ALIASES=$(ui_input "Additional domains separated by commas, or leave empty:" "")
+        DOMAIN_ALIASES=$(ui_input "Additional domains separated by commas, or leave empty:" "${DOMAIN_ALIASES:-}") || return 10
         DOMAIN_ALIASES=${DOMAIN_ALIASES,,}
         DOMAIN_ALIASES=${DOMAIN_ALIASES// /}
         if [[ -n $DOMAIN_ALIASES ]]; then
@@ -532,19 +604,23 @@ collect_network_and_domain() {
             done
         fi
     else
-        selected SSL && unset 'SELECTED[SSL]'
+        if selected SSL; then unset 'SELECTED[SSL]'; fi
         selected REVERB && die "Public Reverb WebSocket access requires a domain in this installer version."
     fi
+    return 0
 }
 
 collect_web() {
     WEB_SERVER="none"
     if selected WEB; then
-        WEB_SERVER=$(ui_menu "Select the web server:" \
+        local network_hint=""
+        [[ ${NETWORK_MODE:-direct} == "reverse_proxy" ]] && network_hint=" Nginx is recommended as a backend behind Nginx Proxy Manager."
+        WEB_SERVER=$(ui_menu "Select the web server.$network_hint" \
             "nginx" "Nginx — recommended for Laravel/PHP and proxying" \
             "apache" "Apache HTTP Server" \
-            "caddy" "Caddy — automatic HTTPS")
+            "caddy" "Caddy — automatic HTTPS only in direct mode") || return 10
     fi
+    return 0
 }
 
 collect_database() {
@@ -556,13 +632,14 @@ collect_database() {
         DB_ENGINE=$(ui_menu "Select the database engine:" \
             "mariadb" "MariaDB" \
             "mysql" "MySQL" \
-            "postgresql" "PostgreSQL")
-        DB_NAME=$(ui_input "Database name:" "${PROJECT_SLUG//-/_}")
+            "postgresql" "PostgreSQL") || return 10
+        DB_NAME=$(ui_input "Database name:" "${DB_NAME:-${PROJECT_SLUG//-/_}}") || return 10
         validate_db_identifier "$DB_NAME" || die "Invalid database name."
-        DB_USER=$(ui_input "Database user:" "${PROJECT_SLUG//-/_}_app")
+        DB_USER=$(ui_input "Database user:" "${DB_USER:-${PROJECT_SLUG//-/_}_app}") || return 10
         validate_db_identifier "$DB_USER" || die "Invalid database user."
         DB_PASSWORD=$(random_secret 40)
     fi
+    return 0
 }
 
 collect_php() {
@@ -585,10 +662,11 @@ collect_php() {
             [[ $version == "$latest_php" && $version != "$default_php" ]] && label="Latest available in APT"
             menu_items+=("$version" "$label")
         done
-        PHP_VERSION=$(ui_menu "PHP versions detected in active Ubuntu repositories. Ubuntu recommended/default: ${default_php:-none}; highest installable from APT: $latest_php; latest stable upstream: ${PHP_UPSTREAM_LATEST:-could not be checked}." "${menu_items[@]}")
+        PHP_VERSION=$(ui_menu "PHP versions detected in active Ubuntu repositories. Ubuntu recommended/default: ${default_php:-none}; highest installable from APT: $latest_php; latest stable upstream: ${PHP_UPSTREAM_LATEST:-could not be checked}." "${menu_items[@]}") || return 10
         PHP_BIN="/usr/bin/php${PHP_VERSION}"
         PHP_FPM_SOCKET="/run/php/php${PHP_VERSION}-fpm.sock"
     fi
+    return 0
 }
 
 collect_node() {
@@ -603,7 +681,7 @@ collect_node() {
         NODE_RECOMMENDED=$(get_node_recommended_version)
         NODE_LATEST=$(get_node_latest_version)
         mapfile -t node_menu < <(get_node_menu_items)
-        NODE_VERSION=$(ui_menu "Node.js from the official nodejs.org distribution. Recommended production version: $NODE_RECOMMENDED LTS; latest Current: $NODE_LATEST." "${node_menu[@]}")
+        NODE_VERSION=$(ui_menu "Node.js from the official nodejs.org distribution. Recommended production version: $NODE_RECOMMENDED LTS; latest Current: $NODE_LATEST." "${node_menu[@]}") || return 10
         local node_arch
         case "$(uname -m)" in
             x86_64) node_arch="x64" ;;
@@ -615,6 +693,7 @@ collect_node() {
         NPM_BIN="$NODE_PREFIX/bin/npm"
         rm -f "${NODE_INDEX_FILE:-}" "${NODE_SCHEDULE_FILE:-}"
     fi
+    return 0
 }
 
 collect_git() {
@@ -634,22 +713,26 @@ collect_git() {
 
     if selected GIT; then
         if [[ -z $GIT_REPO ]]; then
-            GIT_REPO=$(ui_input "Git repository URL (for an SSH key, use git@host:owner/repo.git):" "")
+            GIT_REPO=$(ui_input "Git repository URL (for an SSH key, use git@host:owner/repo.git):" "") || return 10
             [[ -n $GIT_REPO ]] || die "The repository URL is required."
         fi
-        GIT_BRANCH=$(ui_input "Deployment branch:" "main")
+        GIT_BRANCH=$(ui_input "Deployment branch:" "${GIT_BRANCH:-main}") || return 10
         [[ $GIT_BRANCH =~ ^[A-Za-z0-9._/-]+$ && $GIT_BRANCH != -* ]] || die "Invalid branch name."
-        ui_yesno "Clone the project during this installation?" yes && GIT_CLONE_NOW=1 || true
+
+        local decision
+        decision=$(ui_decision "Clone the project during this installation?" yes) || return 10
+        [[ $decision == "yes" ]] && GIT_CLONE_NOW=1
+
         GIT_DEPLOY_TRIGGER=$(ui_menu "How should future deployments be triggered?" \
             "manual" "Manual deployment command" \
-            "cron" "Automatically poll the repository using cron")
+            "cron" "Automatically poll the repository using cron") || return 10
         if [[ $GIT_DEPLOY_TRIGGER == "cron" ]]; then
             GIT_POLL_MINUTES=$(ui_menu "How often should the installer check for a new commit?" \
                 "1" "Every 1 minute" \
                 "5" "Every 5 minutes — recommended" \
                 "10" "Every 10 minutes" \
                 "15" "Every 15 minutes" \
-                "30" "Every 30 minutes")
+                "30" "Every 30 minutes") || return 10
             if ((GIT_CLONE_NOW == 0)); then
                 GIT_CLONE_NOW=1
                 ui_msg "Automatic deployment requires a local repository copy, so the project will be cloned during installation."
@@ -661,34 +744,40 @@ collect_git() {
                 "bitbucket" "Bitbucket Cloud — Repository access key" \
                 "github" "GitHub — Deploy key" \
                 "gitlab" "GitLab — Deploy key" \
-                "custom" "Another Git SSH server")
+                "custom" "Another Git SSH server") || return 10
             GIT_HOST=$(extract_git_host "$GIT_REPO")
             [[ -n $GIT_HOST ]] || die "Could not determine the SSH host from the repository URL."
             GIT_SSH_USER=$(extract_git_user "$GIT_REPO")
             GIT_SSH_PORT=$(extract_git_port "$GIT_REPO")
             if [[ $GIT_PROVIDER == "custom" ]]; then
-                GIT_SSH_PORT=$(ui_input "Git server SSH port:" "$GIT_SSH_PORT")
+                GIT_SSH_PORT=$(ui_input "Git server SSH port:" "$GIT_SSH_PORT") || return 10
                 validate_port "$GIT_SSH_PORT" || die "Invalid Git server SSH port."
             fi
             GIT_KEY_PATH="/home/$DEPLOY_USER/.ssh/id_ed25519_${PROJECT_SLUG//-/_}"
             if [[ $GIT_DEPLOY_TRIGGER == "cron" ]]; then
                 GIT_SSH_PASSPHRASE=""
                 ui_msg "A dedicated key without a passphrase will be generated for automatic cron deployment. Grant it only the required repository permissions, preferably read-only."
-            elif ui_yesno "Automatic deployment requires a key without a passphrase or a working ssh-agent. Generate a dedicated key without a passphrase?" yes; then
-                GIT_SSH_PASSPHRASE=""
             else
-                GIT_SSH_PASSPHRASE=$(ui_password "Enter the SSH key passphrase. Manual deployment will require a working ssh-agent:")
-                [[ -n $GIT_SSH_PASSPHRASE ]] || die "The key passphrase cannot be empty in the selected mode."
+                decision=$(ui_decision "Generate a dedicated deployment key without a passphrase?" yes) || return 10
+                if [[ $decision == "yes" ]]; then
+                    GIT_SSH_PASSPHRASE=""
+                else
+                    GIT_SSH_PASSPHRASE=$(ui_password "Enter the SSH key passphrase. Manual deployment will require a working ssh-agent:") || return 10
+                    [[ -n $GIT_SSH_PASSPHRASE ]] || die "The key passphrase cannot be empty in the selected mode."
+                fi
             fi
         fi
 
         if [[ $APP_TYPE == "laravel" ]]; then
-            ui_yesno "Should automatic deployment run migrations with php artisan migrate --force?" no && GIT_RUN_MIGRATIONS=1 || true
+            decision=$(ui_decision "Should deployment run php artisan migrate --force?" no) || return 10
+            [[ $decision == "yes" ]] && GIT_RUN_MIGRATIONS=1
         fi
         if selected NODE; then
-            ui_yesno "Should automatic deployment install dependencies and build the Node/pnpm frontend?" yes && GIT_RUN_BUILD=1 || true
+            decision=$(ui_decision "Should deployment install dependencies and build the Node/pnpm frontend?" yes) || return 10
+            [[ $decision == "yes" ]] && GIT_RUN_BUILD=1
         fi
     fi
+    return 0
 }
 
 extract_git_host() {
@@ -737,32 +826,32 @@ collect_runtime() {
     REVERB_APP_SECRET=""
 
     if [[ $APP_TYPE == "node" ]]; then
-        NODE_PORT=$(ui_input "Internal Node.js application port:" "3000")
+        NODE_PORT=$(ui_input "Internal Node.js application port:" "${NODE_PORT:-3000}") || return 10
         validate_port "$NODE_PORT" || die "Invalid Node.js port."
         assert_no_port_conflict "$NODE_PORT" "Node.js application" "node"
         local default_node_start="npm start"
         selected PNPM && default_node_start="pnpm start"
-        NODE_START_COMMAND=$(ui_input "Node.js start command executed in the application directory:" "$default_node_start")
+        NODE_START_COMMAND=$(ui_input "Node.js start command executed in the application directory:" "${NODE_START_COMMAND:-$default_node_start}") || return 10
         [[ -n $NODE_START_COMMAND ]] || die "The Node.js start command is required."
     fi
 
     if selected QUEUE; then
-        QUEUE_WORKERS=$(ui_input "Number of Laravel queue worker processes:" "2")
+        QUEUE_WORKERS=$(ui_input "Number of Laravel queue worker processes:" "${QUEUE_WORKERS:-2}") || return 10
         [[ $QUEUE_WORKERS =~ ^[1-9][0-9]?$ ]] || die "The number of workers must be between 1 and 99."
-        QUEUE_NAMES=$(ui_input "Queue names separated by commas:" "default")
+        QUEUE_NAMES=$(ui_input "Queue names separated by commas:" "${QUEUE_NAMES:-default}") || return 10
         [[ $QUEUE_NAMES =~ ^[A-Za-z0-9_,.-]+$ ]] || die "Invalid queue list."
-        QUEUE_TRIES=$(ui_input "Number of job attempts:" "3")
+        QUEUE_TRIES=$(ui_input "Number of job attempts:" "${QUEUE_TRIES:-3}") || return 10
         [[ $QUEUE_TRIES =~ ^[1-9][0-9]*$ ]] || die "Invalid number of attempts."
-        QUEUE_TIMEOUT=$(ui_input "Job timeout in seconds:" "90")
+        QUEUE_TIMEOUT=$(ui_input "Job timeout in seconds:" "${QUEUE_TIMEOUT:-90}") || return 10
         [[ $QUEUE_TIMEOUT =~ ^[1-9][0-9]*$ ]] || die "Invalid timeout."
     fi
 
     if selected REVERB; then
-        REVERB_DOMAIN=$(ui_input "Separate domain for Laravel Reverb/WebSocket:" "reverb.$DOMAIN")
+        REVERB_DOMAIN=$(ui_input "Separate domain for Laravel Reverb/WebSocket:" "${REVERB_DOMAIN:-reverb.$DOMAIN}") || return 10
         REVERB_DOMAIN=${REVERB_DOMAIN,,}
         validate_domain "$REVERB_DOMAIN" || die "Invalid Reverb domain."
         [[ $REVERB_DOMAIN != "$DOMAIN" ]] || die "The Reverb domain must be different from the primary domain in this installer version."
-        REVERB_PORT=$(ui_input "Internal Reverb port:" "8080")
+        REVERB_PORT=$(ui_input "Internal Reverb port:" "${REVERB_PORT:-8080}") || return 10
         validate_port "$REVERB_PORT" || die "Invalid Reverb port."
         assert_no_port_conflict "$REVERB_PORT" "Laravel Reverb" "reverb"
         REVERB_APP_ID=$(random_secret 12)
@@ -773,16 +862,23 @@ collect_runtime() {
     if [[ $APP_TYPE == "node" ]] || selected QUEUE || selected REVERB; then
         PROCESS_MANAGER=$(ui_menu "Long-running process manager:" \
             "systemd" "systemd — recommended, without an additional layer" \
-            "supervisor" "Supervisor")
+            "supervisor" "Supervisor") || return 10
     fi
+    return 0
 }
 
 collect_ssl() {
     SSL_EMAIL=""
     SSL_DNS_OK=0
+
+    if [[ ${NETWORK_MODE:-direct} == "reverse_proxy" ]]; then
+        if selected SSL; then unset 'SELECTED[SSL]'; fi
+        return 0
+    fi
+
     if selected SSL; then
         [[ $DOMAIN_MODE == "domain" ]] || die "HTTPS requires a domain."
-        SSL_EMAIL=$(ui_input "Email address for Let's Encrypt / ACME:" "")
+        SSL_EMAIL=$(ui_input "Email address for Let's Encrypt / ACME:" "${SSL_EMAIL:-}") || return 10
         [[ $SSL_EMAIL =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || die "Invalid ACME email address."
 
         local domains=("$DOMAIN") alias resolved resolved6 ipv6 report=""
@@ -815,13 +911,21 @@ collect_ssl() {
         ui_textbox_content "DNS verification" "$report"
 
         if ((SSL_DNS_OK == 0)); then
-            if ui_yesno "At least one DNS A/AAAA record does not point to this server. The certificate will not be issued now. Continue installation without HTTPS?" no; then
+            local decision
+            decision=$(ui_decision "At least one DNS A/AAAA record does not point to this server. Continue installation without local HTTPS?" no) || return 10
+            if [[ $decision == "yes" ]]; then
                 unset 'SELECTED[SSL]'
+                EXTERNAL_SCHEME="http"
             else
                 die "Correct the DNS records and run the installer again."
             fi
+        else
+            EXTERNAL_SCHEME="https"
         fi
+    else
+        EXTERNAL_SCHEME="http"
     fi
+    return 0
 }
 
 collect_security() {
@@ -835,10 +939,10 @@ collect_security() {
     UFW_EXTRA_PORTS=""
 
     if selected SSH_HARDEN; then
-        SSH_ADMIN_USER=$(ui_input "SSH/sudo administrator user:" "admin")
+        SSH_ADMIN_USER=$(ui_input "SSH/sudo administrator user:" "${SSH_ADMIN_USER:-admin}") || return 10
         validate_unix_user "$SSH_ADMIN_USER" || die "Invalid administrator username."
         [[ $SSH_ADMIN_USER != "root" ]] || die "Choose a separate administrator account, not root."
-        SSH_NEW_PORT=$(ui_input "New SSH port. For safety, the current port will remain active until manual finalization:" "$SSH_NEW_PORT")
+        SSH_NEW_PORT=$(ui_input "New SSH port. For safety, the current port will remain active until manual finalization:" "$SSH_NEW_PORT") || return 10
         validate_port "$SSH_NEW_PORT" || die "Invalid SSH port."
         assert_no_port_conflict "$SSH_NEW_PORT" "New SSH" "ssh"
 
@@ -846,16 +950,16 @@ collect_security() {
         auth_mode=$(ui_menu "Administrator authentication method:" \
             "key" "Provided SSH public key only — recommended" \
             "key_password" "SSH key and random emergency password" \
-            "password" "Random password without providing a key")
+            "password" "Random password without providing a key") || return 10
         case "$auth_mode" in
             key)
                 SSH_PASSWORD_AUTH="no"
-                SSH_ADMIN_PUBLIC_KEY=$(ui_input "Paste the complete administrator public key (ssh-ed25519 ...):" "")
+                SSH_ADMIN_PUBLIC_KEY=$(ui_input "Paste the complete administrator public key (ssh-ed25519 ...):" "") || return 10
                 [[ $SSH_ADMIN_PUBLIC_KEY =~ ^(ssh-ed25519|sk-ssh-ed25519@openssh.com|ecdsa-sha2-nistp256|ssh-rsa)[[:space:]] ]] || die "Invalid administrator public key."
                 ;;
             key_password)
                 SSH_PASSWORD_AUTH="yes"
-                SSH_ADMIN_PUBLIC_KEY=$(ui_input "Paste the complete administrator public key:" "")
+                SSH_ADMIN_PUBLIC_KEY=$(ui_input "Paste the complete administrator public key:" "") || return 10
                 [[ $SSH_ADMIN_PUBLIC_KEY =~ ^(ssh-ed25519|sk-ssh-ed25519@openssh.com|ecdsa-sha2-nistp256|ssh-rsa)[[:space:]] ]] || die "Invalid administrator public key."
                 SSH_ADMIN_PASSWORD=$(random_secret 28)
                 ;;
@@ -865,15 +969,13 @@ collect_security() {
                 ;;
         esac
 
-        if ui_yesno "Disable root SSH login completely?" yes; then
-            SSH_ROOT_LOGIN="no"
-        else
-            SSH_ROOT_LOGIN="prohibit-password"
-        fi
+        local decision
+        decision=$(ui_decision "Disable root SSH login completely?" yes) || return 10
+        [[ $decision == "yes" ]] && SSH_ROOT_LOGIN="no" || SSH_ROOT_LOGIN="prohibit-password"
     fi
 
     if selected UFW; then
-        UFW_EXTRA_PORTS=$(ui_input "Additional public TCP ports for UFW, separated by commas; leave empty if none:" "")
+        UFW_EXTRA_PORTS=$(ui_input "Additional public TCP ports for UFW, separated by commas; leave empty if none:" "${UFW_EXTRA_PORTS:-}") || return 10
         UFW_EXTRA_PORTS=${UFW_EXTRA_PORTS// /}
         if [[ -n $UFW_EXTRA_PORTS ]]; then
             local port
@@ -883,6 +985,7 @@ collect_security() {
             done
         fi
     fi
+    return 0
 }
 
 collect_cron_and_backups() {
@@ -898,9 +1001,9 @@ collect_cron_and_backups() {
             CRON_EXPRESSION="* * * * *"
             CRON_COMMAND="cd $APP_PATH && $PHP_BIN artisan schedule:run"
         else
-            CRON_EXPRESSION=$(ui_input "Cron expression (5 fields), for example 0 3 * * *:" "0 3 * * *")
+            CRON_EXPRESSION=$(ui_input "Cron expression (5 fields), for example 0 3 * * *:" "${CRON_EXPRESSION:-0 3 * * *}") || return 10
             [[ $(awk '{print NF}' <<<"$CRON_EXPRESSION") -eq 5 ]] || die "The cron expression must contain 5 fields."
-            CRON_COMMAND=$(ui_input "Cron command executed as $DEPLOY_USER:" "")
+            CRON_COMMAND=$(ui_input "Cron command executed as $DEPLOY_USER:" "${CRON_COMMAND:-}") || return 10
             [[ -n $CRON_COMMAND ]] || die "The cron command is required."
         fi
     fi
@@ -908,13 +1011,16 @@ collect_cron_and_backups() {
     if selected BACKUPS; then
         BACKUP_SCHEDULE=$(ui_menu "Backup frequency:" \
             "daily" "Daily" \
-            "weekly" "Weekly on Sunday")
-        BACKUP_TIME=$(ui_input "Backup time HH:MM:" "03:30")
+            "weekly" "Weekly on Sunday") || return 10
+        BACKUP_TIME=$(ui_input "Backup time HH:MM:" "${BACKUP_TIME:-03:30}") || return 10
         validate_hhmm "$BACKUP_TIME" || die "Invalid backup time."
-        BACKUP_RETENTION_DAYS=$(ui_input "Backup retention in days:" "14")
+        BACKUP_RETENTION_DAYS=$(ui_input "Backup retention in days:" "${BACKUP_RETENTION_DAYS:-14}") || return 10
         [[ $BACKUP_RETENTION_DAYS =~ ^[1-9][0-9]{0,3}$ ]] || die "Invalid retention period."
-        ui_yesno "Should the backup include application files (excluding vendor, node_modules, and logs)?" yes || BACKUP_INCLUDE_FILES=0
+        local decision
+        decision=$(ui_decision "Should the backup include application files (excluding vendor, node_modules, and logs)?" yes) || return 10
+        [[ $decision == "yes" ]] && BACKUP_INCLUDE_FILES=1 || BACKUP_INCLUDE_FILES=0
     fi
+    return 0
 }
 
 summary_text() {
@@ -924,30 +1030,33 @@ summary_text() {
         selected "$key" && components+="$key "
     done
     cat <<EOF
-Project:              $PROJECT_NAME ($PROJECT_SLUG)
+Project:                 $PROJECT_NAME ($PROJECT_SLUG)
 Application type:        $APP_TYPE
-Components:           $components
-Deployment user:    $DEPLOY_USER
-Directory:              $APP_PATH
-Web root:               ${WEB_ROOT_PATH:-automatic detection after checkout}
-Domain:               ${DOMAIN:-none; IP only}
-Aliases:               ${DOMAIN_ALIASES:-none}
-Public DNS IP:     $PUBLIC_IP
-Local bind address:   $BIND_IP
-Local IPv6:         ${LOCAL_IPV6S:-none}
-Web server:           $WEB_SERVER
-Database:                 $DB_ENGINE ${DB_NAME:+($DB_NAME / $DB_USER)}
-PHP:                  ${PHP_VERSION:-not selected} ${PHP_UPSTREAM_LATEST:+(upstream latest: $PHP_UPSTREAM_LATEST)}
-Node.js:              ${NODE_VERSION:-not selected} ${NODE_RECOMMENDED:+(recommended LTS: $NODE_RECOMMENDED; Current: $NODE_LATEST)}
-pnpm:                 $(selected PNPM && echo yes || echo no)
-Redis:                $(selected REDIS && echo yes || echo no)
-Reverb:               ${REVERB_DOMAIN:-no}
-Git:                  ${GIT_REPO:-no} $(selected GIT && printf '(branch: %s; mode: %s)' "$GIT_BRANCH" "$GIT_DEPLOY_TRIGGER" || true)
-SSH deployment key:     $(selected GIT_SSH_KEY && echo yes || echo no)
-Process manager:     $PROCESS_MANAGER
-HTTPS:                $(selected SSL && echo yes || echo no)
-Current/new SSH port: $CURRENT_SSH_PORTS / $SSH_NEW_PORT
-Backup:               $(selected BACKUPS && echo "$BACKUP_SCHEDULE $BACKUP_TIME, retention $BACKUP_RETENTION_DAYS days" || echo no)
+Components:              $components
+Deployment user:         $DEPLOY_USER
+Directory:               $APP_PATH
+Web root:                ${WEB_ROOT_PATH:-automatic detection after checkout}
+Network topology:        ${NETWORK_MODE:-direct}
+Domain:                  ${DOMAIN:-none; IP only}
+Aliases:                 ${DOMAIN_ALIASES:-none}
+External protocol:       ${EXTERNAL_SCHEME:-http}
+Public DNS IP:           ${PUBLIC_IP:-not required}
+Reverse proxy IP:        ${REVERSE_PROXY_IP:-none}
+Local bind address:      $BIND_IP
+Local IPv6:              ${LOCAL_IPV6S:-none}
+Web server:              $WEB_SERVER
+Database:                $DB_ENGINE ${DB_NAME:+($DB_NAME / $DB_USER)}
+PHP:                     ${PHP_VERSION:-not selected} ${PHP_UPSTREAM_LATEST:+(upstream latest: $PHP_UPSTREAM_LATEST)}
+Node.js:                 ${NODE_VERSION:-not selected} ${NODE_RECOMMENDED:+(recommended LTS: $NODE_RECOMMENDED; Current: $NODE_LATEST)}
+pnpm:                    $(selected PNPM && echo yes || echo no)
+Redis:                   $(selected REDIS && echo yes || echo no)
+Reverb:                  ${REVERB_DOMAIN:-no}
+Git:                     ${GIT_REPO:-no} $(selected GIT && printf '(branch: %s; mode: %s)' "$GIT_BRANCH" "$GIT_DEPLOY_TRIGGER" || true)
+SSH deployment key:      $(selected GIT_SSH_KEY && echo yes || echo no)
+Process manager:         $PROCESS_MANAGER
+Local HTTPS certificate: $(selected SSL && echo yes || echo no)
+Current/new SSH port:    $CURRENT_SSH_PORTS / $SSH_NEW_PORT
+Backup:                  $(selected BACKUPS && echo "$BACKUP_SCHEDULE $BACKUP_TIME, retention $BACKUP_RETENTION_DAYS days" || echo no)
 EOF
 }
 
@@ -960,7 +1069,7 @@ save_answers() {
         printf '# QuickDeploy %s — configuration generated %s\n' "$SCRIPT_VERSION" "$(date -Is)"
         printf 'CONFIG_SCHEMA_VERSION=%q\n' "$CONFIG_SCHEMA_VERSION"
         local name
-        for name in PROJECT_SLUG PROJECT_NAME APP_TYPE DEPLOY_USER APP_PATH WEB_ROOT_PATH DOMAIN_MODE DOMAIN DOMAIN_ALIASES PUBLIC_IP BIND_IP LOCAL_IPV6S WEB_SERVER DB_ENGINE DB_NAME DB_USER DB_PASSWORD PHP_VERSION PHP_BIN PHP_FPM_SOCKET PHP_UPSTREAM_LATEST NODE_VERSION NODE_PREFIX NODE_BIN NPM_BIN NODE_RECOMMENDED NODE_LATEST GIT_REPO GIT_BRANCH GIT_PROVIDER GIT_HOST GIT_SSH_USER GIT_SSH_PORT GIT_KEY_PATH GIT_CLONE_NOW GIT_RUN_MIGRATIONS GIT_RUN_BUILD GIT_DEPLOY_TRIGGER GIT_POLL_MINUTES GIT_SSH_PASSPHRASE PROCESS_MANAGER NODE_PORT NODE_START_COMMAND QUEUE_WORKERS QUEUE_NAMES QUEUE_TRIES QUEUE_TIMEOUT REVERB_DOMAIN REVERB_PORT REVERB_APP_ID REVERB_APP_KEY REVERB_APP_SECRET SSL_EMAIL CURRENT_SSH_PORTS SSH_NEW_PORT SSH_ADMIN_USER SSH_ADMIN_PUBLIC_KEY SSH_PASSWORD_AUTH SSH_ROOT_LOGIN SSH_ADMIN_PASSWORD UFW_EXTRA_PORTS CRON_EXPRESSION CRON_COMMAND BACKUP_SCHEDULE BACKUP_TIME BACKUP_RETENTION_DAYS BACKUP_INCLUDE_FILES; do
+        for name in PROJECT_SLUG PROJECT_NAME APP_TYPE DEPLOY_USER APP_PATH WEB_ROOT_PATH NETWORK_MODE EXTERNAL_SCHEME REVERSE_PROXY_IP DOMAIN_MODE DOMAIN DOMAIN_ALIASES PUBLIC_IP BIND_IP LOCAL_IPV6S WEB_SERVER DB_ENGINE DB_NAME DB_USER DB_PASSWORD PHP_VERSION PHP_BIN PHP_FPM_SOCKET PHP_UPSTREAM_LATEST NODE_VERSION NODE_PREFIX NODE_BIN NPM_BIN NODE_RECOMMENDED NODE_LATEST GIT_REPO GIT_BRANCH GIT_PROVIDER GIT_HOST GIT_SSH_USER GIT_SSH_PORT GIT_KEY_PATH GIT_CLONE_NOW GIT_RUN_MIGRATIONS GIT_RUN_BUILD GIT_DEPLOY_TRIGGER GIT_POLL_MINUTES GIT_SSH_PASSPHRASE PROCESS_MANAGER NODE_PORT NODE_START_COMMAND QUEUE_WORKERS QUEUE_NAMES QUEUE_TRIES QUEUE_TIMEOUT REVERB_DOMAIN REVERB_PORT REVERB_APP_ID REVERB_APP_KEY REVERB_APP_SECRET SSL_EMAIL CURRENT_SSH_PORTS SSH_NEW_PORT SSH_ADMIN_USER SSH_ADMIN_PUBLIC_KEY SSH_PASSWORD_AUTH SSH_ROOT_LOGIN SSH_ADMIN_PASSWORD UFW_EXTRA_PORTS CRON_EXPRESSION CRON_COMMAND BACKUP_SCHEDULE BACKUP_TIME BACKUP_RETENTION_DAYS BACKUP_INCLUDE_FILES; do
             printf '%s=%q\n' "$name" "${!name:-}"
         done
         for name in "${!SELECTED[@]}"; do
@@ -986,7 +1095,7 @@ choose_saved_config() {
         menu_items+=("$slug" "Saved $modified")
     done
 
-    choice=$(ui_menu "Select a saved QuickDeploy configuration:" "${menu_items[@]}")
+    choice=$(ui_menu "Select a saved QuickDeploy configuration:" "${menu_items[@]}") || return 10
     for index in "${!files[@]}"; do
         if [[ $(basename "$(dirname "${files[$index]}")") == "$choice" ]]; then
             printf '%s' "${files[$index]}"
@@ -1019,6 +1128,10 @@ load_saved_answers() {
     validate_unix_user "${DEPLOY_USER:-}" || die "The saved configuration has an invalid deployment user."
 
     WEB_ROOT_PATH=${WEB_ROOT_PATH:-}
+    NETWORK_MODE=${NETWORK_MODE:-direct}
+    EXTERNAL_SCHEME=${EXTERNAL_SCHEME:-http}
+    REVERSE_PROXY_IP=${REVERSE_PROXY_IP:-}
+    PUBLIC_IP=${PUBLIC_IP:-}
     GIT_SSH_PASSPHRASE=${GIT_SSH_PASSPHRASE:-}
     PHP_BIN=${PHP_BIN:-}
     PHP_FPM_SOCKET=${PHP_FPM_SOCKET:-}
@@ -1049,19 +1162,29 @@ load_saved_answers() {
 
 prepare_configuration() {
     local -a configs=()
-    local mode saved summary
+    local mode saved summary action
     mapfile -t configs < <(saved_config_files)
 
     if ((${#configs[@]} > 0)); then
         mode=$(ui_menu "Saved QuickDeploy configurations were found. What should the installer do?" \
             "load" "Load a saved configuration" \
-            "new" "Start a new configuration")
+            "new" "Start a new configuration") || mode="new"
         if [[ $mode == "load" ]]; then
-            saved=$(choose_saved_config) || die "No saved configuration was selected."
-            load_saved_answers "$saved"
-            summary=$(summary_text)
-            ui_textbox_content "Loaded configuration" "$summary"
-            ui_yesno "Use this saved configuration and start installation? Choose No to return and start a new configuration." no && return 0
+            saved=$(choose_saved_config) || saved=""
+            if [[ -n $saved ]]; then
+                load_saved_answers "$saved"
+                summary=$(summary_text)
+                ui_textbox_content "Loaded configuration" "$summary"
+                action=$(ui_menu "What should be done with this saved configuration?" \
+                    "install" "Use it and start installation" \
+                    "new" "Start a new questionnaire" \
+                    "back" "Choose another saved configuration") || action="new"
+                [[ $action == "install" ]] && return 0
+                if [[ $action == "back" ]]; then
+                    prepare_configuration
+                    return
+                fi
+            fi
         fi
     fi
 
@@ -1071,24 +1194,80 @@ prepare_configuration() {
 }
 
 collect_all() {
-    collect_components
-    collect_project
-    collect_network_and_domain
-    collect_web
-    collect_database
-    collect_php
-    collect_node
-    collect_git
-    collect_runtime
-    collect_ssl
-    collect_security
-    collect_cron_and_backups
+    local -a stages=(
+        collect_components
+        collect_project
+        collect_network_and_domain
+        collect_web
+        collect_database
+        collect_php
+        collect_node
+        collect_git
+        collect_runtime
+        collect_ssl
+        collect_security
+        collect_cron_and_backups
+    )
+    local -a labels=(
+        "Components"
+        "Project"
+        "Network and domain"
+        "Web server"
+        "Database"
+        "PHP"
+        "Node.js"
+        "Git deployment"
+        "Runtime processes"
+        "HTTPS"
+        "Security"
+        "Cron and backups"
+    )
+    local stage=0 rc action summary
 
-    local summary
-    summary=$(summary_text)
-    ui_textbox_content "Pre-installation summary" "$summary"
-    ui_yesno "All required data has been collected. Start the installation?" no || die "Installation was not started."
-    save_answers
+    while ((stage < ${#stages[@]})); do
+        log "Questionnaire section $((stage + 1))/${#stages[@]}: ${labels[$stage]}"
+        if "${stages[$stage]}"; then
+            stage=$((stage + 1))
+        else
+            rc=$?
+            if ((rc == 10)); then
+                if ((stage > 0)); then
+                    stage=$((stage - 1))
+                else
+                    if ui_yesno "You are at the first section. Exit QuickDeploy?" no; then
+                        exit 0
+                    fi
+                fi
+            else
+                return "$rc"
+            fi
+        fi
+    done
+
+    while true; do
+        summary=$(summary_text)
+        ui_textbox_content "Pre-installation summary" "$summary"
+        action=$(ui_menu "All required data has been collected. What should QuickDeploy do?" \
+            "install" "Save the answers and start installation" \
+            "back" "Return to the previous questionnaire section") || action="back"
+        if [[ $action == "install" ]]; then
+            save_answers
+            return 0
+        fi
+        stage=$((${#stages[@]} - 1))
+        while ((stage < ${#stages[@]})); do
+            if "${stages[$stage]}"; then
+                stage=$((stage + 1))
+            else
+                rc=$?
+                if ((rc == 10)); then
+                    if ((stage > 0)); then stage=$((stage - 1)); fi
+                else
+                    return "$rc"
+                fi
+            fi
+        done
+    done
 }
 
 install_base_packages() {
@@ -1491,7 +1670,7 @@ configure_application() {
 
         env_set "$APP_PATH/.env" APP_NAME "$PROJECT_NAME"
         if [[ -n $DOMAIN ]]; then
-            env_set "$APP_PATH/.env" APP_URL "$(selected SSL && echo https || echo http)://$DOMAIN"
+            env_set "$APP_PATH/.env" APP_URL "${EXTERNAL_SCHEME:-http}://$DOMAIN"
         else
             env_set "$APP_PATH/.env" APP_URL "http://$PUBLIC_IP"
         fi
@@ -1530,7 +1709,7 @@ configure_application() {
             env_set "$APP_PATH/.env" REVERB_APP_KEY "$REVERB_APP_KEY"
             env_set "$APP_PATH/.env" REVERB_APP_SECRET "$REVERB_APP_SECRET"
             env_set "$APP_PATH/.env" REVERB_HOST "$REVERB_DOMAIN"
-            if selected SSL; then
+            if [[ ${EXTERNAL_SCHEME:-http} == "https" ]]; then
                 env_set "$APP_PATH/.env" REVERB_PORT "443"
                 env_set "$APP_PATH/.env" REVERB_SCHEME "https"
             else
@@ -1652,10 +1831,21 @@ server_names_nginx() {
 }
 
 configure_nginx() {
-    local root names config listen_http
+    local root names config listen_http forwarded_proto real_ip_block="" fastcgi_proxy_block=""
     root=$(web_root)
     names=$(server_names_nginx)
     config="/etc/nginx/sites-available/$PROJECT_SLUG"
+    forwarded_proto='$scheme'
+    if [[ ${NETWORK_MODE:-direct} == "reverse_proxy" ]]; then
+        forwarded_proto='$http_x_forwarded_proto'
+        if [[ -n ${REVERSE_PROXY_IP:-} ]]; then
+            real_ip_block=$(printf '    set_real_ip_from %s;\n    real_ip_header X-Forwarded-For;\n    real_ip_recursive on;' "$REVERSE_PROXY_IP")
+        fi
+        fastcgi_proxy_block='        fastcgi_param HTTP_X_FORWARDED_PROTO $http_x_forwarded_proto;'
+        if [[ ${EXTERNAL_SCHEME:-http} == "https" ]]; then
+            fastcgi_proxy_block+=$'\n        fastcgi_param HTTPS on;'
+        fi
+    fi
     if [[ $BIND_IP == "0.0.0.0" ]]; then
         listen_http=$'    listen 80;\n    listen [::]:80;'
     else
@@ -1667,6 +1857,7 @@ configure_nginx() {
 server {
 $listen_http
     server_name $names;
+$real_ip_block
 
     location / {
         proxy_pass http://127.0.0.1:$NODE_PORT;
@@ -1674,7 +1865,7 @@ $listen_http
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "upgrade";
     }
@@ -1685,6 +1876,7 @@ EOF
 server {
 $listen_http
     server_name $names;
+$real_ip_block
     root $root;
     index index.php index.html;
     client_max_body_size 64m;
@@ -1695,6 +1887,7 @@ $listen_http
 
     location ~ \.php$ {
         include snippets/fastcgi-php.conf;
+$fastcgi_proxy_block
         fastcgi_pass unix:$PHP_FPM_SOCKET;
     }
 
@@ -1706,6 +1899,7 @@ EOF
 server {
 $listen_http
     server_name $names;
+$real_ip_block
     root $root;
     index index.html;
     location / { try_files \$uri \$uri/ =404; }
@@ -1722,6 +1916,7 @@ EOF
 server {
 $listen_http
     server_name $REVERB_DOMAIN;
+$real_ip_block
 
     location / {
         proxy_http_version 1.1;
@@ -1730,6 +1925,7 @@ $listen_http
         proxy_set_header SERVER_PORT \$server_port;
         proxy_set_header REMOTE_ADDR \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "Upgrade";
         proxy_pass http://127.0.0.1:$REVERB_PORT;
@@ -1752,11 +1948,26 @@ configure_apache() {
     if selected PHP; then
         a2enconf "php${PHP_VERSION}-fpm" >>"$LOG_FILE" 2>&1 || true
     fi
+    local apache_proxy_env=""
+    if [[ ${NETWORK_MODE:-direct} == "reverse_proxy" ]]; then
+        a2enmod remoteip setenvif headers >>"$LOG_FILE" 2>&1 || true
+        if [[ -n ${REVERSE_PROXY_IP:-} ]]; then
+            cat > /etc/apache2/conf-available/quickdeploy-remoteip.conf <<EOF
+RemoteIPHeader X-Forwarded-For
+RemoteIPTrustedProxy $REVERSE_PROXY_IP
+EOF
+            a2enconf quickdeploy-remoteip >>"$LOG_FILE" 2>&1 || true
+        fi
+        if [[ ${EXTERNAL_SCHEME:-http} == "https" ]]; then
+            apache_proxy_env="    SetEnvIf X-Forwarded-Proto https HTTPS=on"
+        fi
+    fi
 
     if [[ $APP_TYPE == "node" ]]; then
         cat >"$config" <<EOF
 <VirtualHost $vhost_bind:80>
     ServerName $names
+$apache_proxy_env
     ProxyPreserveHost On
     ProxyPass / http://127.0.0.1:$NODE_PORT/ upgrade=websocket
     ProxyPassReverse / http://127.0.0.1:$NODE_PORT/
@@ -1768,6 +1979,7 @@ EOF
         cat >"$config" <<EOF
 <VirtualHost $vhost_bind:80>
     ServerName $names
+$apache_proxy_env
     DocumentRoot $root
     <Directory $root>
         Options FollowSymLinks
@@ -1793,6 +2005,7 @@ EOF
         cat >"/etc/apache2/sites-available/${PROJECT_SLUG}-reverb.conf" <<EOF
 <VirtualHost $vhost_bind:80>
     ServerName $REVERB_DOMAIN
+$apache_proxy_env
     ProxyPreserveHost On
     ProxyPass / http://127.0.0.1:$REVERB_PORT/ upgrade=websocket
     ProxyPassReverse / http://127.0.0.1:$REVERB_PORT/
@@ -1807,7 +2020,7 @@ EOF
 }
 
 configure_caddy() {
-    local root site_address reverb_address caddyfile block="" bind_line=""
+    local root site_address reverb_address caddyfile block="" bind_line="" global_options="" php_fastcgi_line
     root=$(web_root)
     if [[ -n $DOMAIN ]]; then
         local caddy_hosts="$DOMAIN" caddy_alias
@@ -1837,13 +2050,24 @@ configure_caddy() {
     caddyfile="/etc/caddy/Caddyfile"
 
     if [[ -n $SSL_EMAIL ]]; then
-        block+="{\n    email $SSL_EMAIL\n}\n\n"
+        global_options+="    email $SSL_EMAIL\n"
     fi
+    if [[ ${NETWORK_MODE:-direct} == "reverse_proxy" && -n ${REVERSE_PROXY_IP:-} ]]; then
+        global_options+="    servers {\n        trusted_proxies static $REVERSE_PROXY_IP\n        trusted_proxies_strict\n    }\n"
+    fi
+    if [[ -n $global_options ]]; then
+        block+="{\n$global_options}\n\n"
+    fi
+
     block+="$site_address {\n$bind_line"
     if [[ $APP_TYPE == "node" ]]; then
         block+="    reverse_proxy 127.0.0.1:$NODE_PORT\n"
     elif [[ $APP_TYPE == "php" || $APP_TYPE == "laravel" ]]; then
-        block+="    root * $root\n    encode zstd gzip\n    @hidden path /.git/* /.env /.env.* /.ht*\n    respond @hidden 404\n    php_fastcgi unix/$PHP_FPM_SOCKET\n    file_server\n"
+        php_fastcgi_line="    php_fastcgi unix/$PHP_FPM_SOCKET"
+        if [[ ${NETWORK_MODE:-direct} == "reverse_proxy" && ${EXTERNAL_SCHEME:-http} == "https" ]]; then
+            php_fastcgi_line+=" {\n        env HTTPS on\n    }"
+        fi
+        block+="    root * $root\n    encode zstd gzip\n    @hidden path /.git/* /.env /.env.* /.ht*\n    respond @hidden 404\n$php_fastcgi_line\n    file_server\n"
     else
         block+="    root * $root\n    encode zstd gzip\n    @hidden path /.git/* /.env /.env.* /.ht*\n    respond @hidden 404\n    file_server\n"
     fi
@@ -2136,8 +2360,16 @@ configure_ufw() {
         ufw allow "$SSH_NEW_PORT/tcp" comment 'SSH QuickDeploy' >>"$LOG_FILE" 2>&1
     fi
     if selected WEB; then
-        ufw allow 80/tcp comment 'HTTP' >>"$LOG_FILE" 2>&1
-        ufw allow 443/tcp comment 'HTTPS' >>"$LOG_FILE" 2>&1
+        if [[ ${NETWORK_MODE:-direct} == "reverse_proxy" ]]; then
+            if [[ -n ${REVERSE_PROXY_IP:-} ]]; then
+                ufw allow from "$REVERSE_PROXY_IP" to any port 80 proto tcp comment 'HTTP from reverse proxy' >>"$LOG_FILE" 2>&1
+            else
+                ufw allow 80/tcp comment 'HTTP backend for reverse proxy' >>"$LOG_FILE" 2>&1
+            fi
+        else
+            ufw allow 80/tcp comment 'HTTP' >>"$LOG_FILE" 2>&1
+            selected SSL && ufw allow 443/tcp comment 'HTTPS' >>"$LOG_FILE" 2>&1
+        fi
     fi
     if [[ -n $UFW_EXTRA_PORTS ]]; then
         IFS=',' read -r -a _ports <<<"$UFW_EXTRA_PORTS"
@@ -2414,9 +2646,15 @@ create_credentials_report() {
         printf '  Deployment user: %s (no system password unless one was set manually)\n' "$DEPLOY_USER"
         printf '  Domain: %s\n' "${DOMAIN:-none}"
         printf '  Aliases: %s\n' "${DOMAIN_ALIASES:-none}"
-        printf '  Public IP: %s\n' "$PUBLIC_IP"
+        printf '  Network topology: %s\n' "${NETWORK_MODE:-direct}"
+        printf '  External protocol: %s\n' "${EXTERNAL_SCHEME:-http}"
+        printf '  Public IP: %s\n' "${PUBLIC_IP:-not required}"
+        printf '  Reverse proxy IP: %s\n' "${REVERSE_PROXY_IP:-none}"
         printf '  Local bind IP: %s\n' "$BIND_IP"
         printf '  Local global IPv6 addresses: %s\n\n' "${LOCAL_IPV6S:-none}"
+        if [[ ${NETWORK_MODE:-direct} == "reverse_proxy" ]]; then
+            printf '  Nginx Proxy Manager backend: http://%s:80\n\n' "$BIND_IP"
+        fi
 
         printf 'STACK\n'
         printf '  Web server: %s\n' "$WEB_SERVER"
@@ -2553,7 +2791,7 @@ main() {
     require_root
     require_ubuntu_2604
     bootstrap_ui
-    ui_msg "QuickDeploy will first collect all selections and required data. Installation will begin only after displaying the complete summary.\n\nVersion: $SCRIPT_VERSION"
+    ui_msg "QuickDeploy will first collect all selections and required data. Every questionnaire screen has a Back option. Installation will begin only after displaying the complete summary.\n\nVersion: $SCRIPT_VERSION"
     prepare_configuration
     install_all
     local final
