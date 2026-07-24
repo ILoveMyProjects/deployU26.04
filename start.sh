@@ -6,7 +6,7 @@ set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-SCRIPT_VERSION="0.3.0"
+SCRIPT_VERSION="0.3.1"
 PROGRAM="QuickDeploy Ubuntu 26.04"
 STATE_ROOT="/root/quickdeploy"
 CONFIG_SCHEMA_VERSION="3"
@@ -68,6 +68,13 @@ bootstrap_ui() {
 
 ui_msg() {
     whiptail --title "$PROGRAM" --msgbox "$1" 20 78
+}
+
+ui_invalid() {
+    local message=$1
+    whiptail --title "$PROGRAM — Invalid value" --msgbox "$message
+
+Correct the value and try again. Use Back to return to the previous section." 20 82
 }
 
 ui_yesno() {
@@ -447,29 +454,64 @@ collect_project() {
 
     GIT_REPO=${GIT_REPO:-}
     if selected GIT; then
-        GIT_REPO=$(ui_input "Git repository URL (for an SSH key, use git@host:owner/repo.git):" "$GIT_REPO") || return 10
-        [[ -n $GIT_REPO ]] || die "The repository URL is required."
-        repository_folder=$(git_repository_name "$GIT_REPO")
-        validate_slug "$repository_folder" || die "Could not derive a safe project directory from the repository URL."
+        while true; do
+            GIT_REPO=$(ui_input "Git repository URL (for a deployment SSH key, use git@host:owner/repo.git):" "$GIT_REPO") || return 10
+            if [[ -z $GIT_REPO ]]; then
+                ui_invalid "The repository URL is required."
+                continue
+            fi
+            repository_folder=$(git_repository_name "$GIT_REPO")
+            if ! validate_slug "$repository_folder"; then
+                ui_invalid "A safe project directory could not be derived from this repository URL:\n\n$GIT_REPO"
+                continue
+            fi
+            if selected GIT_SSH_KEY && [[ -z $(extract_git_host "$GIT_REPO") ]]; then
+                ui_invalid "A deployment SSH key was selected, but this is not an SSH repository URL.\n\nUse a URL such as:\ngit@bitbucket.org:owner/repository.git"
+                continue
+            fi
+            break
+        done
         project_default=$repository_folder
     fi
 
-    project_input=$(ui_input "Project identifier or domain. Dots, spaces, and underscores are converted to hyphens:" "${PROJECT_SLUG:-$project_default}") || return 10
-    PROJECT_SLUG=$(normalize_project_slug "$project_input")
-    validate_slug "$PROJECT_SLUG" || die "Invalid project identifier after normalization."
+    while true; do
+        project_input=$(ui_input "Project identifier or domain. Dots, spaces, and underscores are converted to hyphens:" "${PROJECT_SLUG:-$project_default}") || return 10
+        PROJECT_SLUG=$(normalize_project_slug "$project_input")
+        if ! validate_slug "$PROJECT_SLUG"; then
+            ui_invalid "The project identifier could not be converted to a safe value. It must start with a letter and contain only lowercase letters, digits, and hyphens."
+            continue
+        fi
+        break
+    done
 
     if [[ ${project_input,,} != "$PROJECT_SLUG" ]]; then
         ui_msg "The project identifier will be stored as: $PROJECT_SLUG"
     fi
 
-    PROJECT_NAME=$(ui_input "Human-readable project name:" "${PROJECT_NAME:-$PROJECT_SLUG}") || return 10
+    while true; do
+        PROJECT_NAME=$(ui_input "Human-readable project name:" "${PROJECT_NAME:-$PROJECT_SLUG}") || return 10
+        [[ -n ${PROJECT_NAME//[[:space:]]/} ]] && break
+        ui_invalid "The human-readable project name cannot be empty."
+    done
 
-    APP_TYPE=$(ui_menu "Application type to deploy:" \
-        "laravel" "Laravel / PHP + optional Node frontend" \
-        "php" "Standard PHP application" \
-        "node" "Node.js application behind a reverse proxy" \
-        "static" "Static HTML/JavaScript website or SPA" \
-        "none" "Services only, without an application") || return 10
+    while true; do
+        APP_TYPE=$(ui_menu "Application type to deploy:" \
+            "laravel" "Laravel / PHP + optional Node frontend" \
+            "php" "Standard PHP application" \
+            "node" "Node.js application behind a reverse proxy" \
+            "static" "Static HTML/JavaScript website or SPA" \
+            "none" "Services only, without an application") || return 10
+
+        if selected REVERB && [[ $APP_TYPE != "laravel" ]]; then
+            ui_invalid "Laravel Reverb was selected, so the application type must be Laravel."
+            continue
+        fi
+        if selected QUEUE && [[ $APP_TYPE != "laravel" ]]; then
+            ui_invalid "Laravel queues were selected, so the application type must be Laravel."
+            continue
+        fi
+        break
+    done
 
     if [[ $APP_TYPE == "laravel" ]]; then
         set_selected PHP
@@ -480,26 +522,31 @@ collect_project() {
         set_selected NODE
     fi
 
-    if selected REVERB && [[ $APP_TYPE != "laravel" ]]; then
-        die "Laravel Reverb requires the Laravel application type."
-    fi
-    if selected QUEUE && [[ $APP_TYPE != "laravel" ]]; then
-        die "Queues are supported only for Laravel in this installer version."
-    fi
-
-    DEPLOY_USER=$(ui_input "Deployment system user:" "${DEPLOY_USER:-deploy}") || return 10
-    validate_unix_user "$DEPLOY_USER" || die "Invalid system username."
-    [[ $DEPLOY_USER != "root" ]] || die "The deployment user cannot be root."
+    while true; do
+        DEPLOY_USER=$(ui_input "Deployment system user:" "${DEPLOY_USER:-deploy}") || return 10
+        if ! validate_unix_user "$DEPLOY_USER"; then
+            ui_invalid "Invalid Linux username. Use 1–31 characters: lowercase letters, digits, underscores, or hyphens; start with a lowercase letter or underscore."
+            continue
+        fi
+        if [[ $DEPLOY_USER == "root" ]]; then
+            ui_invalid "The deployment user cannot be root. Enter a separate unprivileged account, for example deploy."
+            continue
+        fi
+        break
+    done
 
     if selected GIT; then
         APP_PATH="/var/www/$repository_folder"
         ui_msg "The application directory was derived automatically from the Git repository:\n\n$APP_PATH"
     else
-        APP_PATH=$(ui_input "Application directory (must be an absolute path without spaces):" "${APP_PATH:-/var/www/$PROJECT_SLUG}") || return 10
+        while true; do
+            APP_PATH=$(ui_input "Application directory (must be an absolute path without spaces):" "${APP_PATH:-/var/www/$PROJECT_SLUG}") || return 10
+            if [[ $APP_PATH =~ ^/[A-Za-z0-9._/-]+$ && $APP_PATH != "/" && $APP_PATH != *"/../"* && $APP_PATH != */.. ]]; then
+                break
+            fi
+            ui_invalid "The application directory must be an absolute path without spaces or '..' path segments.\n\nExample: /var/www/$PROJECT_SLUG"
+        done
     fi
-
-    [[ $APP_PATH =~ ^/[A-Za-z0-9._/-]+$ && $APP_PATH != "/" && $APP_PATH != *"/../"* && $APP_PATH != */.. ]] \
-        || die "The application directory contains invalid characters or a '..' path segment."
     return 0
 }
 
@@ -516,7 +563,7 @@ collect_network_and_domain() {
     REVERSE_PROXY_IP=""
     EXTERNAL_SCHEME="http"
 
-    local bind_mode
+    local bind_mode public_mode alias invalid_alias
     if [[ $NETWORK_MODE == "reverse_proxy" ]]; then
         set_selected WEB
         if selected SSL; then
@@ -524,27 +571,45 @@ collect_network_and_domain() {
             ui_msg "Local certificate installation has been disabled. The upstream reverse proxy will terminate HTTPS."
         fi
 
-        bind_mode=$(ui_menu "Backend bind address. Detected LAN address: ${DETECTED_LOCAL_IP:-none}. For a reverse proxy on another machine, the detected LAN address is recommended." \
-            "detected" "Use the detected local/LAN address — recommended" \
-            "all" "0.0.0.0 — all interfaces" \
-            "manual" "Enter a local address manually") || return 10
-        case "$bind_mode" in
-            all) BIND_IP="0.0.0.0" ;;
-            detected)
-                [[ -n $DETECTED_LOCAL_IP ]] || die "No local IPv4 address was detected."
-                BIND_IP=$DETECTED_LOCAL_IP
-                ;;
-            manual)
-                BIND_IP=$(ui_input "Enter the local IPv4 bind address:" "$DETECTED_LOCAL_IP") || return 10
-                validate_ipv4 "$BIND_IP" || die "Invalid local IPv4 address."
-                ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$BIND_IP" || die "Address $BIND_IP is not currently assigned to any local interface."
-                ;;
-        esac
+        while true; do
+            bind_mode=$(ui_menu "Backend bind address. Detected LAN address: ${DETECTED_LOCAL_IP:-none}." \
+                "detected" "Use the detected local/LAN address — recommended" \
+                "all" "0.0.0.0 — all interfaces" \
+                "manual" "Enter a local address manually") || return 10
+            case "$bind_mode" in
+                all) BIND_IP="0.0.0.0"; break ;;
+                detected)
+                    if [[ -z $DETECTED_LOCAL_IP ]]; then
+                        ui_invalid "No local IPv4 address was detected. Choose manual mode and enter an address assigned to this server."
+                        continue
+                    fi
+                    BIND_IP=$DETECTED_LOCAL_IP
+                    break
+                    ;;
+                manual)
+                    while true; do
+                        BIND_IP=$(ui_input "Enter the local IPv4 bind address:" "$DETECTED_LOCAL_IP") || return 10
+                        if ! validate_ipv4 "$BIND_IP"; then
+                            ui_invalid "Invalid IPv4 address: $BIND_IP"
+                            continue
+                        fi
+                        if ! ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$BIND_IP"; then
+                            ui_invalid "Address $BIND_IP is not assigned to any local interface on this server."
+                            continue
+                        fi
+                        break
+                    done
+                    break
+                    ;;
+            esac
+        done
 
-        REVERSE_PROXY_IP=$(ui_input "IPv4 address of Nginx Proxy Manager / reverse proxy. Leave empty only if UFW may allow port 80 from any source:" "${REVERSE_PROXY_IP:-}") || return 10
-        if [[ -n $REVERSE_PROXY_IP ]]; then
-            validate_ipv4 "$REVERSE_PROXY_IP" || die "Invalid reverse proxy IPv4 address."
-        fi
+        while true; do
+            REVERSE_PROXY_IP=$(ui_input "IPv4 address of Nginx Proxy Manager / reverse proxy. Leave empty only if UFW may allow port 80 from any source:" "${REVERSE_PROXY_IP:-}") || return 10
+            [[ -z $REVERSE_PROXY_IP ]] && break
+            validate_ipv4 "$REVERSE_PROXY_IP" && break
+            ui_invalid "Invalid reverse proxy IPv4 address: $REVERSE_PROXY_IP"
+        done
 
         EXTERNAL_SCHEME=$(ui_menu "Public protocol used by the domain at the reverse proxy:" \
             "https" "HTTPS — recommended; certificate is managed by the proxy" \
@@ -552,60 +617,100 @@ collect_network_and_domain() {
         DOMAIN_MODE="domain"
     else
         DETECTED_PUBLIC_IP=$(detect_public_ipv4 || true)
-        local public_mode
-        public_mode=$(ui_menu "Public IPv4 address used by the domain DNS. Detected: ${DETECTED_PUBLIC_IP:-none}." \
-            "detected" "Use the automatically detected public IP" \
-            "manual" "Enter the public IP manually") || return 10
-        if [[ $public_mode == "detected" ]]; then
-            [[ -n $DETECTED_PUBLIC_IP ]] || die "No public IPv4 address was detected. Select manual mode."
-            PUBLIC_IP=$DETECTED_PUBLIC_IP
-        else
-            PUBLIC_IP=$(ui_input "Enter the public IPv4 address:" "$DETECTED_PUBLIC_IP") || return 10
-        fi
-        validate_ipv4 "$PUBLIC_IP" || die "Invalid public IPv4 address."
+        while true; do
+            public_mode=$(ui_menu "Public IPv4 address used by the domain DNS. Detected: ${DETECTED_PUBLIC_IP:-none}." \
+                "detected" "Use the automatically detected public IP" \
+                "manual" "Enter the public IP manually") || return 10
+            if [[ $public_mode == "detected" ]]; then
+                if [[ -z $DETECTED_PUBLIC_IP ]]; then
+                    ui_invalid "No public IPv4 address was detected. Select manual mode and enter the public IP."
+                    continue
+                fi
+                PUBLIC_IP=$DETECTED_PUBLIC_IP
+                break
+            fi
+            while true; do
+                PUBLIC_IP=$(ui_input "Enter the public IPv4 address:" "$DETECTED_PUBLIC_IP") || return 10
+                validate_ipv4 "$PUBLIC_IP" && break
+                ui_invalid "Invalid public IPv4 address: $PUBLIC_IP"
+            done
+            break
+        done
 
-        bind_mode=$(ui_menu "Local service bind address. Detected interface address: ${DETECTED_LOCAL_IP:-none}. The public IP may not be assigned locally, for example when using NAT." \
-            "all" "0.0.0.0 — all interfaces (recommended for web services)" \
-            "detected" "Use the detected local address" \
-            "manual" "Enter a local address manually") || return 10
-        case "$bind_mode" in
-            all) BIND_IP="0.0.0.0" ;;
-            detected)
-                [[ -n $DETECTED_LOCAL_IP ]] || die "No local IPv4 address was detected."
-                BIND_IP=$DETECTED_LOCAL_IP
-                ;;
-            manual)
-                BIND_IP=$(ui_input "Enter the local IPv4 bind address:" "$DETECTED_LOCAL_IP") || return 10
-                validate_ipv4 "$BIND_IP" || die "Invalid local IPv4 address."
-                ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$BIND_IP" || die "Address $BIND_IP is not currently assigned to any local interface."
-                ;;
-        esac
+        while true; do
+            bind_mode=$(ui_menu "Local service bind address. Detected interface address: ${DETECTED_LOCAL_IP:-none}." \
+                "all" "0.0.0.0 — all interfaces (recommended for web services)" \
+                "detected" "Use the detected local address" \
+                "manual" "Enter a local address manually") || return 10
+            case "$bind_mode" in
+                all) BIND_IP="0.0.0.0"; break ;;
+                detected)
+                    if [[ -z $DETECTED_LOCAL_IP ]]; then
+                        ui_invalid "No local IPv4 address was detected. Choose manual mode."
+                        continue
+                    fi
+                    BIND_IP=$DETECTED_LOCAL_IP
+                    break
+                    ;;
+                manual)
+                    while true; do
+                        BIND_IP=$(ui_input "Enter the local IPv4 bind address:" "$DETECTED_LOCAL_IP") || return 10
+                        if ! validate_ipv4 "$BIND_IP"; then
+                            ui_invalid "Invalid local IPv4 address: $BIND_IP"
+                            continue
+                        fi
+                        if ! ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$BIND_IP"; then
+                            ui_invalid "Address $BIND_IP is not assigned to any local interface on this server."
+                            continue
+                        fi
+                        break
+                    done
+                    break
+                    ;;
+            esac
+        done
 
-        DOMAIN_MODE=$(ui_menu "Application access method:" \
-            "domain" "DNS domain" \
-            "ip" "IP address only, without a domain") || return 10
+        while true; do
+            DOMAIN_MODE=$(ui_menu "Application access method:" \
+                "domain" "DNS domain" \
+                "ip" "IP address only, without a domain") || return 10
+            if [[ $DOMAIN_MODE == "ip" ]] && selected REVERB; then
+                ui_invalid "Public Laravel Reverb/WebSocket access requires a domain. Select DNS domain or go Back and disable Reverb."
+                continue
+            fi
+            break
+        done
         selected SSL && EXTERNAL_SCHEME="https" || EXTERNAL_SCHEME="http"
     fi
 
     DOMAIN=""
     DOMAIN_ALIASES=""
     if [[ $DOMAIN_MODE == "domain" ]]; then
-        DOMAIN=$(ui_input "Primary domain, without https:// (for example app.example.com):" "${DOMAIN:-}") || return 10
-        DOMAIN=${DOMAIN,,}
-        validate_domain "$DOMAIN" || die "Invalid domain."
-        DOMAIN_ALIASES=$(ui_input "Additional domains separated by commas, or leave empty:" "${DOMAIN_ALIASES:-}") || return 10
-        DOMAIN_ALIASES=${DOMAIN_ALIASES,,}
-        DOMAIN_ALIASES=${DOMAIN_ALIASES// /}
-        if [[ -n $DOMAIN_ALIASES ]]; then
-            local alias
-            IFS=',' read -r -a _aliases <<<"$DOMAIN_ALIASES"
-            for alias in "${_aliases[@]}"; do
-                validate_domain "$alias" || die "Invalid additional domain: $alias"
-            done
-        fi
+        while true; do
+            DOMAIN=$(ui_input "Primary domain, without https:// (for example app.example.com):" "${DOMAIN:-}") || return 10
+            DOMAIN=${DOMAIN,,}
+            validate_domain "$DOMAIN" && break
+            ui_invalid "Invalid domain: $DOMAIN\n\nEnter only the hostname, without http://, https://, a path, or a port."
+        done
+        while true; do
+            DOMAIN_ALIASES=$(ui_input "Additional domains separated by commas, or leave empty:" "${DOMAIN_ALIASES:-}") || return 10
+            DOMAIN_ALIASES=${DOMAIN_ALIASES,,}
+            DOMAIN_ALIASES=${DOMAIN_ALIASES// /}
+            invalid_alias=""
+            if [[ -n $DOMAIN_ALIASES ]]; then
+                IFS=',' read -r -a _aliases <<<"$DOMAIN_ALIASES"
+                for alias in "${_aliases[@]}"; do
+                    if ! validate_domain "$alias"; then invalid_alias=$alias; break; fi
+                done
+            fi
+            [[ -z $invalid_alias ]] && break
+            ui_invalid "Invalid additional domain: $invalid_alias\n\nEnter comma-separated hostnames without protocols or paths."
+        done
     else
-        if selected SSL; then unset 'SELECTED[SSL]'; fi
-        selected REVERB && die "Public Reverb WebSocket access requires a domain in this installer version."
+        if selected SSL; then
+            unset 'SELECTED[SSL]'
+            ui_msg "Local HTTPS was disabled because IP-only mode was selected."
+        fi
     fi
     return 0
 }
@@ -633,10 +738,16 @@ collect_database() {
             "mariadb" "MariaDB" \
             "mysql" "MySQL" \
             "postgresql" "PostgreSQL") || return 10
-        DB_NAME=$(ui_input "Database name:" "${DB_NAME:-${PROJECT_SLUG//-/_}}") || return 10
-        validate_db_identifier "$DB_NAME" || die "Invalid database name."
-        DB_USER=$(ui_input "Database user:" "${DB_USER:-${PROJECT_SLUG//-/_}_app}") || return 10
-        validate_db_identifier "$DB_USER" || die "Invalid database user."
+        while true; do
+            DB_NAME=$(ui_input "Database name:" "${DB_NAME:-${PROJECT_SLUG//-/_}}") || return 10
+            validate_db_identifier "$DB_NAME" && break
+            ui_invalid "Invalid database name. Start with a letter and use only letters, digits, and underscores; maximum 63 characters."
+        done
+        while true; do
+            DB_USER=$(ui_input "Database user:" "${DB_USER:-${PROJECT_SLUG//-/_}_app}") || return 10
+            validate_db_identifier "$DB_USER" && break
+            ui_invalid "Invalid database user. Start with a letter and use only letters, digits, and underscores; maximum 63 characters."
+        done
         DB_PASSWORD=$(random_secret 40)
     fi
     return 0
@@ -713,11 +824,17 @@ collect_git() {
 
     if selected GIT; then
         if [[ -z $GIT_REPO ]]; then
-            GIT_REPO=$(ui_input "Git repository URL (for an SSH key, use git@host:owner/repo.git):" "") || return 10
-            [[ -n $GIT_REPO ]] || die "The repository URL is required."
+            while true; do
+                GIT_REPO=$(ui_input "Git repository URL (for an SSH key, use git@host:owner/repo.git):" "") || return 10
+                [[ -n $GIT_REPO ]] && break
+                ui_invalid "The repository URL is required."
+            done
         fi
-        GIT_BRANCH=$(ui_input "Deployment branch:" "${GIT_BRANCH:-main}") || return 10
-        [[ $GIT_BRANCH =~ ^[A-Za-z0-9._/-]+$ && $GIT_BRANCH != -* ]] || die "Invalid branch name."
+        while true; do
+            GIT_BRANCH=$(ui_input "Deployment branch:" "${GIT_BRANCH:-main}") || return 10
+            if [[ $GIT_BRANCH =~ ^[A-Za-z0-9._/-]+$ && $GIT_BRANCH != -* ]]; then break; fi
+            ui_invalid "Invalid branch name. Use letters, digits, dots, underscores, slashes, or hyphens; it cannot start with a hyphen."
+        done
 
         local decision
         decision=$(ui_decision "Clone the project during this installation?" yes) || return 10
@@ -746,12 +863,18 @@ collect_git() {
                 "gitlab" "GitLab — Deploy key" \
                 "custom" "Another Git SSH server") || return 10
             GIT_HOST=$(extract_git_host "$GIT_REPO")
-            [[ -n $GIT_HOST ]] || die "Could not determine the SSH host from the repository URL."
+            if [[ -z $GIT_HOST ]]; then
+                ui_invalid "The repository URL is not an SSH URL, so an SSH deployment key cannot be used. Go Back to Project and enter a URL such as git@bitbucket.org:owner/repository.git."
+                return 10
+            fi
             GIT_SSH_USER=$(extract_git_user "$GIT_REPO")
             GIT_SSH_PORT=$(extract_git_port "$GIT_REPO")
             if [[ $GIT_PROVIDER == "custom" ]]; then
-                GIT_SSH_PORT=$(ui_input "Git server SSH port:" "$GIT_SSH_PORT") || return 10
-                validate_port "$GIT_SSH_PORT" || die "Invalid Git server SSH port."
+                while true; do
+                    GIT_SSH_PORT=$(ui_input "Git server SSH port:" "$GIT_SSH_PORT") || return 10
+                    validate_port "$GIT_SSH_PORT" && break
+                    ui_invalid "Invalid Git server SSH port. Enter a number from 1 to 65535."
+                done
             fi
             GIT_KEY_PATH="/home/$DEPLOY_USER/.ssh/id_ed25519_${PROJECT_SLUG//-/_}"
             if [[ $GIT_DEPLOY_TRIGGER == "cron" ]]; then
@@ -762,8 +885,11 @@ collect_git() {
                 if [[ $decision == "yes" ]]; then
                     GIT_SSH_PASSPHRASE=""
                 else
-                    GIT_SSH_PASSPHRASE=$(ui_password "Enter the SSH key passphrase. Manual deployment will require a working ssh-agent:") || return 10
-                    [[ -n $GIT_SSH_PASSPHRASE ]] || die "The key passphrase cannot be empty in the selected mode."
+                    while true; do
+                        GIT_SSH_PASSPHRASE=$(ui_password "Enter the SSH key passphrase. Manual deployment will require a working ssh-agent:") || return 10
+                        [[ -n $GIT_SSH_PASSPHRASE ]] && break
+                        ui_invalid "The key passphrase cannot be empty in the selected mode."
+                    done
                 fi
             fi
         fi
@@ -826,34 +952,80 @@ collect_runtime() {
     REVERB_APP_SECRET=""
 
     if [[ $APP_TYPE == "node" ]]; then
-        NODE_PORT=$(ui_input "Internal Node.js application port:" "${NODE_PORT:-3000}") || return 10
-        validate_port "$NODE_PORT" || die "Invalid Node.js port."
-        assert_no_port_conflict "$NODE_PORT" "Node.js application" "node"
+        while true; do
+            NODE_PORT=$(ui_input "Internal Node.js application port:" "${NODE_PORT:-3000}") || return 10
+            if ! validate_port "$NODE_PORT"; then
+                ui_invalid "Invalid Node.js port. Enter a number from 1 to 65535."
+                continue
+            fi
+            local reason
+            reason=$(port_conflict_reason "$NODE_PORT" "node" || true)
+            if [[ -n $reason ]]; then
+                ui_invalid "Node.js port $NODE_PORT conflicts with $reason. Enter another port."
+                continue
+            fi
+            break
+        done
         local default_node_start="npm start"
         selected PNPM && default_node_start="pnpm start"
-        NODE_START_COMMAND=$(ui_input "Node.js start command executed in the application directory:" "${NODE_START_COMMAND:-$default_node_start}") || return 10
-        [[ -n $NODE_START_COMMAND ]] || die "The Node.js start command is required."
+        while true; do
+            NODE_START_COMMAND=$(ui_input "Node.js start command executed in the application directory:" "${NODE_START_COMMAND:-$default_node_start}") || return 10
+            [[ -n ${NODE_START_COMMAND//[[:space:]]/} ]] && break
+            ui_invalid "The Node.js start command is required."
+        done
     fi
 
     if selected QUEUE; then
-        QUEUE_WORKERS=$(ui_input "Number of Laravel queue worker processes:" "${QUEUE_WORKERS:-2}") || return 10
-        [[ $QUEUE_WORKERS =~ ^[1-9][0-9]?$ ]] || die "The number of workers must be between 1 and 99."
-        QUEUE_NAMES=$(ui_input "Queue names separated by commas:" "${QUEUE_NAMES:-default}") || return 10
-        [[ $QUEUE_NAMES =~ ^[A-Za-z0-9_,.-]+$ ]] || die "Invalid queue list."
-        QUEUE_TRIES=$(ui_input "Number of job attempts:" "${QUEUE_TRIES:-3}") || return 10
-        [[ $QUEUE_TRIES =~ ^[1-9][0-9]*$ ]] || die "Invalid number of attempts."
-        QUEUE_TIMEOUT=$(ui_input "Job timeout in seconds:" "${QUEUE_TIMEOUT:-90}") || return 10
-        [[ $QUEUE_TIMEOUT =~ ^[1-9][0-9]*$ ]] || die "Invalid timeout."
+        while true; do
+            QUEUE_WORKERS=$(ui_input "Number of Laravel queue worker processes:" "${QUEUE_WORKERS:-2}") || return 10
+            [[ $QUEUE_WORKERS =~ ^[1-9][0-9]?$ ]] && break
+            ui_invalid "The number of workers must be between 1 and 99."
+        done
+        while true; do
+            QUEUE_NAMES=$(ui_input "Queue names separated by commas:" "${QUEUE_NAMES:-default}") || return 10
+            [[ $QUEUE_NAMES =~ ^[A-Za-z0-9_,.-]+$ ]] && break
+            ui_invalid "Invalid queue list. Use letters, digits, underscores, commas, dots, or hyphens."
+        done
+        while true; do
+            QUEUE_TRIES=$(ui_input "Number of job attempts:" "${QUEUE_TRIES:-3}") || return 10
+            [[ $QUEUE_TRIES =~ ^[1-9][0-9]*$ ]] && break
+            ui_invalid "The number of attempts must be a positive integer."
+        done
+        while true; do
+            QUEUE_TIMEOUT=$(ui_input "Job timeout in seconds:" "${QUEUE_TIMEOUT:-90}") || return 10
+            [[ $QUEUE_TIMEOUT =~ ^[1-9][0-9]*$ ]] && break
+            ui_invalid "The timeout must be a positive integer in seconds."
+        done
     fi
 
     if selected REVERB; then
-        REVERB_DOMAIN=$(ui_input "Separate domain for Laravel Reverb/WebSocket:" "${REVERB_DOMAIN:-reverb.$DOMAIN}") || return 10
-        REVERB_DOMAIN=${REVERB_DOMAIN,,}
-        validate_domain "$REVERB_DOMAIN" || die "Invalid Reverb domain."
-        [[ $REVERB_DOMAIN != "$DOMAIN" ]] || die "The Reverb domain must be different from the primary domain in this installer version."
-        REVERB_PORT=$(ui_input "Internal Reverb port:" "${REVERB_PORT:-8080}") || return 10
-        validate_port "$REVERB_PORT" || die "Invalid Reverb port."
-        assert_no_port_conflict "$REVERB_PORT" "Laravel Reverb" "reverb"
+        while true; do
+            REVERB_DOMAIN=$(ui_input "Separate domain for Laravel Reverb/WebSocket:" "${REVERB_DOMAIN:-reverb.$DOMAIN}") || return 10
+            REVERB_DOMAIN=${REVERB_DOMAIN,,}
+            if ! validate_domain "$REVERB_DOMAIN"; then
+                ui_invalid "Invalid Reverb domain. Enter only a hostname without protocol, path, or port."
+                continue
+            fi
+            if [[ $REVERB_DOMAIN == "$DOMAIN" ]]; then
+                ui_invalid "The Reverb domain must be different from the primary application domain."
+                continue
+            fi
+            break
+        done
+        while true; do
+            REVERB_PORT=$(ui_input "Internal Reverb port:" "${REVERB_PORT:-8080}") || return 10
+            if ! validate_port "$REVERB_PORT"; then
+                ui_invalid "Invalid Reverb port. Enter a number from 1 to 65535."
+                continue
+            fi
+            local reason
+            reason=$(port_conflict_reason "$REVERB_PORT" "reverb" || true)
+            if [[ -n $reason ]]; then
+                ui_invalid "Reverb port $REVERB_PORT conflicts with $reason. Enter another port."
+                continue
+            fi
+            break
+        done
         REVERB_APP_ID=$(random_secret 12)
         REVERB_APP_KEY=$(random_secret 32)
         REVERB_APP_SECRET=$(random_secret 48)
@@ -877,51 +1049,63 @@ collect_ssl() {
     fi
 
     if selected SSL; then
-        [[ $DOMAIN_MODE == "domain" ]] || die "HTTPS requires a domain."
-        SSL_EMAIL=$(ui_input "Email address for Let's Encrypt / ACME:" "${SSL_EMAIL:-}") || return 10
-        [[ $SSL_EMAIL =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || die "Invalid ACME email address."
-
-        local domains=("$DOMAIN") alias resolved resolved6 ipv6 report=""
-        if [[ -n $DOMAIN_ALIASES ]]; then
-            IFS=',' read -r -a _aliases <<<"$DOMAIN_ALIASES"
-            domains+=("${_aliases[@]}")
+        if [[ $DOMAIN_MODE != "domain" ]]; then
+            ui_invalid "Local HTTPS requires a domain. Go Back to Network and domain, select DNS domain, or disable SSL in Components."
+            return 10
         fi
-        [[ -n $REVERB_DOMAIN ]] && domains+=("$REVERB_DOMAIN")
-
-        SSL_DNS_OK=1
-        for alias in "${domains[@]}"; do
-            resolved=$(dig +short A "$alias" | sort -u | paste -sd, -) || true
-            resolved6=$(dig +short AAAA "$alias" | sort -u | paste -sd, -) || true
-            report+="$alias A -> ${resolved:-no A record}\n"
-            report+="$alias AAAA -> ${resolved6:-no AAAA record}\n"
-            if ! tr ',' '\n' <<<"$resolved" | grep -Fxq "$PUBLIC_IP"; then
-                SSL_DNS_OK=0
-            fi
-            if [[ -n $resolved6 ]]; then
-                IFS=',' read -r -a _resolved6 <<<"$resolved6"
-                for ipv6 in "${_resolved6[@]}"; do
-                    if ! tr ',' '\n' <<<"$LOCAL_IPV6S" | grep -Fxq "$ipv6"; then
-                        SSL_DNS_OK=0
-                    fi
-                done
-            fi
+        while true; do
+            SSL_EMAIL=$(ui_input "Email address for Let's Encrypt / ACME:" "${SSL_EMAIL:-}") || return 10
+            [[ $SSL_EMAIL =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] && break
+            ui_invalid "Invalid ACME email address: $SSL_EMAIL"
         done
-        report+="\nExpected public IPv4: $PUBLIC_IP\n"
-        report+="Local global IPv6 addresses: ${LOCAL_IPV6S:-none}"
-        ui_textbox_content "DNS verification" "$report"
 
-        if ((SSL_DNS_OK == 0)); then
-            local decision
-            decision=$(ui_decision "At least one DNS A/AAAA record does not point to this server. Continue installation without local HTTPS?" no) || return 10
-            if [[ $decision == "yes" ]]; then
-                unset 'SELECTED[SSL]'
-                EXTERNAL_SCHEME="http"
-            else
-                die "Correct the DNS records and run the installer again."
+        while true; do
+            local domains=("$DOMAIN") alias resolved resolved6 ipv6 report=""
+            if [[ -n $DOMAIN_ALIASES ]]; then
+                IFS=',' read -r -a _aliases <<<"$DOMAIN_ALIASES"
+                domains+=("${_aliases[@]}")
             fi
-        else
-            EXTERNAL_SCHEME="https"
-        fi
+            [[ -n $REVERB_DOMAIN ]] && domains+=("$REVERB_DOMAIN")
+
+            SSL_DNS_OK=1
+            report=""
+            for alias in "${domains[@]}"; do
+                resolved=$(dig +short A "$alias" | sort -u | paste -sd, -) || true
+                resolved6=$(dig +short AAAA "$alias" | sort -u | paste -sd, -) || true
+                report+="$alias A -> ${resolved:-no A record}\n"
+                report+="$alias AAAA -> ${resolved6:-no AAAA record}\n"
+                if ! tr ',' '\n' <<<"$resolved" | grep -Fxq "$PUBLIC_IP"; then SSL_DNS_OK=0; fi
+                if [[ -n $resolved6 ]]; then
+                    IFS=',' read -r -a _resolved6 <<<"$resolved6"
+                    for ipv6 in "${_resolved6[@]}"; do
+                        if ! tr ',' '\n' <<<"$LOCAL_IPV6S" | grep -Fxq "$ipv6"; then SSL_DNS_OK=0; fi
+                    done
+                fi
+            done
+            report+="\nExpected public IPv4: $PUBLIC_IP\n"
+            report+="Local global IPv6 addresses: ${LOCAL_IPV6S:-none}"
+            ui_textbox_content "DNS verification" "$report"
+
+            if ((SSL_DNS_OK == 1)); then
+                EXTERNAL_SCHEME="https"
+                break
+            fi
+
+            local dns_action
+            dns_action=$(ui_menu "At least one DNS A/AAAA record does not point to this server. What should the installer do?" \
+                "retry" "Check DNS again after you correct the records" \
+                "without_ssl" "Continue without local HTTPS" \
+                "back" "Go Back to the previous questionnaire section") || return 10
+            case "$dns_action" in
+                retry) continue ;;
+                without_ssl)
+                    unset 'SELECTED[SSL]'
+                    EXTERNAL_SCHEME="http"
+                    break
+                    ;;
+                back) return 10 ;;
+            esac
+        done
     else
         EXTERNAL_SCHEME="http"
     fi
@@ -939,12 +1123,32 @@ collect_security() {
     UFW_EXTRA_PORTS=""
 
     if selected SSH_HARDEN; then
-        SSH_ADMIN_USER=$(ui_input "SSH/sudo administrator user:" "${SSH_ADMIN_USER:-admin}") || return 10
-        validate_unix_user "$SSH_ADMIN_USER" || die "Invalid administrator username."
-        [[ $SSH_ADMIN_USER != "root" ]] || die "Choose a separate administrator account, not root."
-        SSH_NEW_PORT=$(ui_input "New SSH port. For safety, the current port will remain active until manual finalization:" "$SSH_NEW_PORT") || return 10
-        validate_port "$SSH_NEW_PORT" || die "Invalid SSH port."
-        assert_no_port_conflict "$SSH_NEW_PORT" "New SSH" "ssh"
+        while true; do
+            SSH_ADMIN_USER=$(ui_input "SSH/sudo administrator user:" "${SSH_ADMIN_USER:-admin}") || return 10
+            if ! validate_unix_user "$SSH_ADMIN_USER"; then
+                ui_invalid "Invalid administrator username. Use a valid Linux username."
+                continue
+            fi
+            if [[ $SSH_ADMIN_USER == "root" ]]; then
+                ui_invalid "Choose a separate administrator account, not root."
+                continue
+            fi
+            break
+        done
+        while true; do
+            SSH_NEW_PORT=$(ui_input "New SSH port. The current port remains active until manual finalization:" "$SSH_NEW_PORT") || return 10
+            if ! validate_port "$SSH_NEW_PORT"; then
+                ui_invalid "Invalid SSH port. Enter a number from 1 to 65535."
+                continue
+            fi
+            local reason
+            reason=$(port_conflict_reason "$SSH_NEW_PORT" "ssh" || true)
+            if [[ -n $reason ]]; then
+                ui_invalid "SSH port $SSH_NEW_PORT conflicts with $reason. Enter another port."
+                continue
+            fi
+            break
+        done
 
         local auth_mode
         auth_mode=$(ui_menu "Administrator authentication method:" \
@@ -954,13 +1158,19 @@ collect_security() {
         case "$auth_mode" in
             key)
                 SSH_PASSWORD_AUTH="no"
-                SSH_ADMIN_PUBLIC_KEY=$(ui_input "Paste the complete administrator public key (ssh-ed25519 ...):" "") || return 10
-                [[ $SSH_ADMIN_PUBLIC_KEY =~ ^(ssh-ed25519|sk-ssh-ed25519@openssh.com|ecdsa-sha2-nistp256|ssh-rsa)[[:space:]] ]] || die "Invalid administrator public key."
+                while true; do
+                    SSH_ADMIN_PUBLIC_KEY=$(ui_input "Paste the complete administrator public key (ssh-ed25519 ...):" "") || return 10
+                    [[ $SSH_ADMIN_PUBLIC_KEY =~ ^(ssh-ed25519|sk-ssh-ed25519@openssh.com|ecdsa-sha2-nistp256|ssh-rsa)[[:space:]] ]] && break
+                    ui_invalid "Invalid SSH public key. Paste the complete single-line public key beginning with ssh-ed25519, ecdsa-sha2-nistp256, sk-ssh-ed25519@openssh.com, or ssh-rsa."
+                done
                 ;;
             key_password)
                 SSH_PASSWORD_AUTH="yes"
-                SSH_ADMIN_PUBLIC_KEY=$(ui_input "Paste the complete administrator public key:" "") || return 10
-                [[ $SSH_ADMIN_PUBLIC_KEY =~ ^(ssh-ed25519|sk-ssh-ed25519@openssh.com|ecdsa-sha2-nistp256|ssh-rsa)[[:space:]] ]] || die "Invalid administrator public key."
+                while true; do
+                    SSH_ADMIN_PUBLIC_KEY=$(ui_input "Paste the complete administrator public key:" "") || return 10
+                    [[ $SSH_ADMIN_PUBLIC_KEY =~ ^(ssh-ed25519|sk-ssh-ed25519@openssh.com|ecdsa-sha2-nistp256|ssh-rsa)[[:space:]] ]] && break
+                    ui_invalid "Invalid SSH public key. Paste the complete single-line public key."
+                done
                 SSH_ADMIN_PASSWORD=$(random_secret 28)
                 ;;
             password)
@@ -975,15 +1185,19 @@ collect_security() {
     fi
 
     if selected UFW; then
-        UFW_EXTRA_PORTS=$(ui_input "Additional public TCP ports for UFW, separated by commas; leave empty if none:" "${UFW_EXTRA_PORTS:-}") || return 10
-        UFW_EXTRA_PORTS=${UFW_EXTRA_PORTS// /}
-        if [[ -n $UFW_EXTRA_PORTS ]]; then
-            local port
-            IFS=',' read -r -a _ports <<<"$UFW_EXTRA_PORTS"
-            for port in "${_ports[@]}"; do
-                validate_port "$port" || die "Invalid additional port: $port"
-            done
-        fi
+        while true; do
+            UFW_EXTRA_PORTS=$(ui_input "Additional public TCP ports for UFW, separated by commas; leave empty if none:" "${UFW_EXTRA_PORTS:-}") || return 10
+            UFW_EXTRA_PORTS=${UFW_EXTRA_PORTS// /}
+            local invalid_port="" port
+            if [[ -n $UFW_EXTRA_PORTS ]]; then
+                IFS=',' read -r -a _ports <<<"$UFW_EXTRA_PORTS"
+                for port in "${_ports[@]}"; do
+                    if ! validate_port "$port"; then invalid_port=$port; break; fi
+                done
+            fi
+            [[ -z $invalid_port ]] && break
+            ui_invalid "Invalid additional TCP port: $invalid_port. Enter comma-separated numbers from 1 to 65535."
+        done
     fi
     return 0
 }
@@ -1001,10 +1215,16 @@ collect_cron_and_backups() {
             CRON_EXPRESSION="* * * * *"
             CRON_COMMAND="cd $APP_PATH && $PHP_BIN artisan schedule:run"
         else
-            CRON_EXPRESSION=$(ui_input "Cron expression (5 fields), for example 0 3 * * *:" "${CRON_EXPRESSION:-0 3 * * *}") || return 10
-            [[ $(awk '{print NF}' <<<"$CRON_EXPRESSION") -eq 5 ]] || die "The cron expression must contain 5 fields."
-            CRON_COMMAND=$(ui_input "Cron command executed as $DEPLOY_USER:" "${CRON_COMMAND:-}") || return 10
-            [[ -n $CRON_COMMAND ]] || die "The cron command is required."
+            while true; do
+                CRON_EXPRESSION=$(ui_input "Cron expression (5 fields), for example 0 3 * * *:" "${CRON_EXPRESSION:-0 3 * * *}") || return 10
+                [[ $(awk '{print NF}' <<<"$CRON_EXPRESSION") -eq 5 ]] && break
+                ui_invalid "The cron expression must contain exactly 5 fields. Example: 0 3 * * *"
+            done
+            while true; do
+                CRON_COMMAND=$(ui_input "Cron command executed as $DEPLOY_USER:" "${CRON_COMMAND:-}") || return 10
+                [[ -n ${CRON_COMMAND//[[:space:]]/} ]] && break
+                ui_invalid "The cron command is required."
+            done
         fi
     fi
 
@@ -1012,10 +1232,16 @@ collect_cron_and_backups() {
         BACKUP_SCHEDULE=$(ui_menu "Backup frequency:" \
             "daily" "Daily" \
             "weekly" "Weekly on Sunday") || return 10
-        BACKUP_TIME=$(ui_input "Backup time HH:MM:" "${BACKUP_TIME:-03:30}") || return 10
-        validate_hhmm "$BACKUP_TIME" || die "Invalid backup time."
-        BACKUP_RETENTION_DAYS=$(ui_input "Backup retention in days:" "${BACKUP_RETENTION_DAYS:-14}") || return 10
-        [[ $BACKUP_RETENTION_DAYS =~ ^[1-9][0-9]{0,3}$ ]] || die "Invalid retention period."
+        while true; do
+            BACKUP_TIME=$(ui_input "Backup time HH:MM:" "${BACKUP_TIME:-03:30}") || return 10
+            validate_hhmm "$BACKUP_TIME" && break
+            ui_invalid "Invalid backup time. Use 24-hour HH:MM format, for example 03:30."
+        done
+        while true; do
+            BACKUP_RETENTION_DAYS=$(ui_input "Backup retention in days:" "${BACKUP_RETENTION_DAYS:-14}") || return 10
+            [[ $BACKUP_RETENTION_DAYS =~ ^[1-9][0-9]{0,3}$ ]] && break
+            ui_invalid "Invalid retention period. Enter a positive number from 1 to 9999 days."
+        done
         local decision
         decision=$(ui_decision "Should the backup include application files (excluding vendor, node_modules, and logs)?" yes) || return 10
         [[ $decision == "yes" ]] && BACKUP_INCLUDE_FILES=1 || BACKUP_INCLUDE_FILES=0
@@ -1123,9 +1349,18 @@ load_saved_answers() {
         unset "$key"
     done < <(grep -oE '^SELECTED_[A-Z0-9_]+' "$file" 2>/dev/null || true)
 
-    validate_slug "${PROJECT_SLUG:-}" || die "The saved configuration has an invalid project identifier."
-    [[ ${APP_PATH:-} =~ ^/[A-Za-z0-9._/-]+$ && $APP_PATH != "/" ]] || die "The saved configuration has an invalid application directory."
-    validate_unix_user "${DEPLOY_USER:-}" || die "The saved configuration has an invalid deployment user."
+    if ! validate_slug "${PROJECT_SLUG:-}"; then
+        warn "Saved configuration has an invalid project identifier: $file"
+        return 1
+    fi
+    if [[ ! ${APP_PATH:-} =~ ^/[A-Za-z0-9._/-]+$ || $APP_PATH == "/" ]]; then
+        warn "Saved configuration has an invalid application directory: $file"
+        return 1
+    fi
+    if ! validate_unix_user "${DEPLOY_USER:-}"; then
+        warn "Saved configuration has an invalid deployment user: $file"
+        return 1
+    fi
 
     WEB_ROOT_PATH=${WEB_ROOT_PATH:-}
     NETWORK_MODE=${NETWORK_MODE:-direct}
@@ -1172,7 +1407,15 @@ prepare_configuration() {
         if [[ $mode == "load" ]]; then
             saved=$(choose_saved_config) || saved=""
             if [[ -n $saved ]]; then
-                load_saved_answers "$saved"
+                if ! load_saved_answers "$saved"; then
+                    ui_invalid "The selected saved configuration is invalid or incomplete:
+
+$saved
+
+Choose another saved configuration or start a new questionnaire."
+                    prepare_configuration
+                    return
+                fi
                 summary=$(summary_text)
                 ui_textbox_content "Loaded configuration" "$summary"
                 action=$(ui_menu "What should be done with this saved configuration?" \
@@ -1513,7 +1756,7 @@ install_redis() {
 
 setup_git_ssh_key() {
     selected GIT_SSH_KEY || return 0
-    log "Generating a dedicated SSH key for the Git repository..."
+    log "Preparing a dedicated SSH key for the Git repository..."
     install -d -o "$DEPLOY_USER" -g "$DEPLOY_USER" -m 700 "/home/$DEPLOY_USER/.ssh"
     if [[ ! -f $GIT_KEY_PATH ]]; then
         sudo -u "$DEPLOY_USER" -H ssh-keygen -t ed25519 -a 64 -N "$GIT_SSH_PASSPHRASE" -C "quickdeploy:$PROJECT_SLUG@$(hostname -f 2>/dev/null || hostname)" -f "$GIT_KEY_PATH" >>"$LOG_FILE" 2>&1
@@ -1544,53 +1787,131 @@ setup_git_ssh_key() {
         custom) provider_path="Add the public key in the Git server control panel or authorized_keys" ;;
     esac
 
-    clear || true
-    printf '\n============================================================\n'
-    printf 'PUBLIC DEPLOYMENT KEY FOR %s\n' "$GIT_PROVIDER"
-    printf '%s\n' "$provider_path"
-    printf 'Add it as a read-only repository access key.\n'
-    printf '============================================================\n'
-    cat "$GIT_KEY_PATH.pub"
-    printf '\n============================================================\n'
-    read -r -p "After adding the key in the provider control panel, press Enter to test the connection... " _
-
-    local test_output test_code=0 batch_opt=""
+    local test_output test_code=0 batch_opt="" action
     [[ -z $GIT_SSH_PASSPHRASE ]] && batch_opt="-o BatchMode=yes"
-    set +e
-    test_output=$(sudo -u "$DEPLOY_USER" -H env HOME="/home/$DEPLOY_USER" GIT_SSH_COMMAND="ssh -p $GIT_SSH_PORT -i $GIT_KEY_PATH -o IdentitiesOnly=yes -o UserKnownHostsFile=$known_hosts" \
-        ssh -T -p "$GIT_SSH_PORT" -i "$GIT_KEY_PATH" $batch_opt -o IdentitiesOnly=yes -o UserKnownHostsFile="$known_hosts" "$GIT_SSH_USER@$GIT_HOST" 2>&1)
-    test_code=$?
-    set -e
-    printf '%s\n' "$test_output" | tee -a "$LOG_FILE" >&3
+    while true; do
+        clear || true
+        printf '\n============================================================\n'
+        printf 'PUBLIC DEPLOYMENT KEY FOR %s\n' "$GIT_PROVIDER"
+        printf '%s\n' "$provider_path"
+        printf 'Add it as a read-only repository access key.\n'
+        printf '============================================================\n'
+        cat "$GIT_KEY_PATH.pub"
+        printf '\n============================================================\n'
+        read -r -p "After adding or correcting the key in the provider control panel, press Enter to test the connection... " _
 
-    if ((test_code != 0)); then
-        if grep -Eqi 'authenticated|successfully authenticated|shell access is disabled|welcome to gitlab' <<<"$test_output"; then
+        set +e
+        test_output=$(sudo -u "$DEPLOY_USER" -H env HOME="/home/$DEPLOY_USER" GIT_SSH_COMMAND="ssh -p $GIT_SSH_PORT -i $GIT_KEY_PATH -o IdentitiesOnly=yes -o UserKnownHostsFile=$known_hosts" \
+            ssh -T -p "$GIT_SSH_PORT" -i "$GIT_KEY_PATH" $batch_opt -o IdentitiesOnly=yes -o UserKnownHostsFile="$known_hosts" "$GIT_SSH_USER@$GIT_HOST" 2>&1)
+        test_code=$?
+        set -e
+        printf '%s\n' "$test_output" | tee -a "$LOG_FILE" >&3
+
+        if ((test_code == 0)) || grep -Eqi 'authenticated|successfully authenticated|shell access is disabled|welcome to gitlab' <<<"$test_output"; then
             log "SSH authentication to $GIT_HOST was confirmed."
-        elif ui_yesno "The SSH test returned exit code $test_code. Continue anyway?\n\n$test_output" no; then
-            warn "Continuing despite a failed SSH test."
-        else
-            die "The SSH key was not accepted by $GIT_HOST."
+            return 0
         fi
-    fi
+
+        action=$(ui_menu "The Git SSH key was not accepted.\n\nHost: $GIT_SSH_USER@$GIT_HOST:$GIT_SSH_PORT\nExit code: $test_code\n\n$test_output\n\nWhat should the installer do?" \
+            "retry" "Test the same key again after correcting provider settings" \
+            "continue" "Continue anyway and let the clone step verify access" \
+            "abort" "Stop installation") || action="abort"
+        case "$action" in
+            retry) continue ;;
+            continue)
+                warn "Continuing despite a failed SSH authentication test."
+                return 0
+                ;;
+            abort) die "Git SSH authentication was not confirmed." ;;
+        esac
+    done
 }
 
 clone_repository() {
     selected GIT || return 0
     ((GIT_CLONE_NOW == 1)) || return 0
-    log "Cloning repository $GIT_REPO, branch $GIT_BRANCH..."
-    if [[ -d "$APP_PATH/.git" ]]; then
-        warn "A repository already exists in $APP_PATH; cloning was skipped."
-        return 0
-    fi
-    if [[ -n $(find "$APP_PATH" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) ]]; then
-        die "Directory $APP_PATH is not empty and does not contain a Git repository."
-    fi
+
     local known_hosts="/home/$DEPLOY_USER/.ssh/known_hosts"
     local -a env_args=()
-    if selected GIT_SSH_KEY; then
-        env_args+=("GIT_SSH_COMMAND=ssh -p $GIT_SSH_PORT -i $GIT_KEY_PATH -o IdentitiesOnly=yes -o UserKnownHostsFile=$known_hosts")
-    fi
-    sudo -u "$DEPLOY_USER" -H env HOME="/home/$DEPLOY_USER" "${env_args[@]}" git clone --branch "$GIT_BRANCH" --single-branch -- "$GIT_REPO" "$APP_PATH" >>"$LOG_FILE" 2>&1
+    local clone_output clone_code action repository_folder
+
+    while true; do
+        log "Cloning repository $GIT_REPO, branch $GIT_BRANCH..."
+        if [[ -d "$APP_PATH/.git" ]]; then
+            warn "A repository already exists in $APP_PATH; cloning was skipped."
+            return 0
+        fi
+        if [[ -n $(find "$APP_PATH" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null) ]]; then
+            action=$(ui_menu "The target directory is not empty and is not a Git repository:\n\n$APP_PATH\n\nWhat should the installer do?" \
+                "retry" "Retry after you empty or move the directory" \
+                "skip" "Continue without cloning" \
+                "abort" "Stop installation") || action="abort"
+            case "$action" in
+                retry) continue ;;
+                skip) warn "Repository cloning was skipped by the user."; GIT_CLONE_NOW=0; return 0 ;;
+                abort) die "Git clone was cancelled because the target directory is not empty." ;;
+            esac
+        fi
+
+        env_args=()
+        if selected GIT_SSH_KEY; then
+            env_args+=("GIT_SSH_COMMAND=ssh -p $GIT_SSH_PORT -i $GIT_KEY_PATH -o IdentitiesOnly=yes -o UserKnownHostsFile=$known_hosts")
+        fi
+        set +e
+        clone_output=$(sudo -u "$DEPLOY_USER" -H env HOME="/home/$DEPLOY_USER" "${env_args[@]}" \
+            git clone --branch "$GIT_BRANCH" --single-branch -- "$GIT_REPO" "$APP_PATH" 2>&1)
+        clone_code=$?
+        set -e
+        printf '%s\n' "$clone_output" >>"$LOG_FILE"
+        if ((clone_code == 0)); then
+            return 0
+        fi
+
+        rm -rf -- "$APP_PATH"
+        install -d -o "$DEPLOY_USER" -g "$DEPLOY_USER" -m 750 "$APP_PATH"
+        action=$(ui_menu "Git clone failed.\n\nRepository: $GIT_REPO\nBranch: $GIT_BRANCH\nExit code: $clone_code\n\n$clone_output\n\nWhat should the installer do?" \
+            "retry" "Retry with the same repository and branch" \
+            "edit" "Enter the repository URL and branch again" \
+            "skip" "Continue without cloning" \
+            "abort" "Stop installation") || action="abort"
+        case "$action" in
+            retry) continue ;;
+            edit)
+                while true; do
+                    GIT_REPO=$(ui_input "Git repository URL:" "$GIT_REPO") || continue
+                    if [[ -z $GIT_REPO ]]; then
+                        ui_invalid "The repository URL is required."
+                        continue
+                    fi
+                    if selected GIT_SSH_KEY && [[ -z $(extract_git_host "$GIT_REPO") ]]; then
+                        ui_invalid "An SSH deployment key is enabled. Enter an SSH URL such as git@bitbucket.org:owner/repository.git."
+                        continue
+                    fi
+                    break
+                done
+                while true; do
+                    GIT_BRANCH=$(ui_input "Deployment branch:" "$GIT_BRANCH") || continue
+                    if [[ $GIT_BRANCH =~ ^[A-Za-z0-9._/-]+$ && $GIT_BRANCH != -* ]]; then break; fi
+                    ui_invalid "Invalid branch name."
+                done
+                repository_folder=$(git_repository_name "$GIT_REPO")
+                APP_PATH="/var/www/$repository_folder"
+                install -d -o "$DEPLOY_USER" -g "$DEPLOY_USER" -m 750 "$APP_PATH"
+                if selected GIT_SSH_KEY; then
+                    GIT_HOST=$(extract_git_host "$GIT_REPO")
+                    GIT_SSH_USER=$(extract_git_user "$GIT_REPO")
+                    GIT_SSH_PORT=$(extract_git_port "$GIT_REPO")
+                    setup_git_ssh_key
+                fi
+                ;;
+            skip)
+                warn "Repository cloning was skipped by the user after a clone error."
+                GIT_CLONE_NOW=0
+                return 0
+                ;;
+            abort) die "Git clone was cancelled by the user." ;;
+        esac
+    done
 }
 
 ensure_app_skeleton() {
@@ -2741,21 +3062,60 @@ create_credentials_report() {
     CREDENTIALS_REPORT="$report"
 }
 
+health_check() {
+    local label=$1
+    shift
+    if "$@" >>"$LOG_FILE" 2>&1; then
+        log "Health check passed: $label"
+        return 0
+    fi
+    HEALTH_FAILURES+=("$label")
+    warn "Health check failed: $label. Installation files were kept; review $LOG_FILE."
+    return 0
+}
+
 health_checks() {
     log "Performing final service checks..."
+    HEALTH_FAILURES=()
+
     case "$WEB_SERVER" in
-        nginx) nginx -t >>"$LOG_FILE" 2>&1; systemctl is-active --quiet nginx ;;
-        apache) apache2ctl configtest >>"$LOG_FILE" 2>&1; systemctl is-active --quiet apache2 ;;
-        caddy) caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >>"$LOG_FILE" 2>&1; systemctl is-active --quiet caddy ;;
+        nginx)
+            health_check "Nginx configuration" nginx -t
+            health_check "Nginx service" systemctl is-active --quiet nginx
+            ;;
+        apache)
+            health_check "Apache configuration" apache2ctl configtest
+            health_check "Apache service" systemctl is-active --quiet apache2
+            ;;
+        caddy)
+            health_check "Caddy configuration" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+            health_check "Caddy service" systemctl is-active --quiet caddy
+            ;;
     esac
-    selected PHP && systemctl is-active --quiet "php${PHP_VERSION}-fpm"
+
+    if selected PHP; then
+        health_check "PHP ${PHP_VERSION} FPM service" systemctl is-active --quiet "php${PHP_VERSION}-fpm"
+    fi
     case "$DB_ENGINE" in
-        mysql) systemctl is-active --quiet mysql ;;
-        mariadb) systemctl is-active --quiet mariadb ;;
-        postgresql) systemctl is-active --quiet postgresql ;;
+        mysql) health_check "MySQL service" systemctl is-active --quiet mysql ;;
+        mariadb) health_check "MariaDB service" systemctl is-active --quiet mariadb ;;
+        postgresql) health_check "PostgreSQL service" systemctl is-active --quiet postgresql ;;
     esac
-    selected REDIS && redis-cli ping | grep -Fxq PONG
-    selected FAIL2BAN && systemctl is-active --quiet fail2ban
+    if selected REDIS; then
+        health_check "Redis PING" bash -c 'redis-cli ping | grep -Fxq PONG'
+    fi
+    if selected FAIL2BAN; then
+        health_check "Fail2ban service" systemctl is-active --quiet fail2ban
+    fi
+
+    if ((${#HEALTH_FAILURES[@]} > 0)); then
+        local report="The installation completed, but these final checks need attention:\n\n"
+        local item
+        for item in "${HEALTH_FAILURES[@]}"; do report+="- $item\n"; done
+        report+="\nNothing was removed or rolled back. Review the log:\n$LOG_FILE"
+        ui_textbox_content "Installation completed with warnings" "$report"
+    fi
+    return 0
 }
 
 install_all() {
@@ -2796,6 +3156,9 @@ main() {
     install_all
     local final
     final="Installation completed.\n\nReport containing usernames and passwords:\n$CREDENTIALS_REPORT\n\nSaved installer answers:\n$ANSWERS_FILE\n\nLog:\n$LOG_FILE"
+    if ((${#HEALTH_FAILURES[@]} > 0)); then
+        final+="\n\nFinal service warnings: ${HEALTH_FAILURES[*]}"
+    fi
     ui_msg "$final"
     printf '\n%s\n' "$final"
 }

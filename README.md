@@ -2,7 +2,7 @@
 
 QuickDeploy is an interactive application-stack installer for a fresh Ubuntu Server 26.04 LTS system. It first collects every selection and required value, displays a complete summary, and starts installation only after confirmation.
 
-Version 0.3 adds Back navigation throughout the questionnaire and a dedicated reverse-proxy mode for servers located behind Nginx Proxy Manager or another LAN proxy. Version 0.2 added automatic Git project-directory naming, project identifier normalization, automatic web-root detection, and saved-configuration loading.
+Version 0.3.1 changes questionnaire validation so an invalid value no longer terminates the installer. The installer explains exactly what is wrong and asks for the same value again, while preserving the Back option. Final service checks are non-fatal and report individual warnings without deleting the completed installation. Version 0.3 added Back navigation and reverse-proxy mode. Version 0.2 added automatic Git project-directory naming, web-root detection, and saved-configuration loading.
 
 ## Running the installer
 
@@ -77,6 +77,14 @@ sudo ./start.sh
 ## Questionnaire navigation
 
 Every questionnaire input, menu, checklist, and decision screen includes a **Back** option. Back returns to the previous logical section instead of terminating the installer. The final summary also allows returning to the last section before installation starts.
+
+## Invalid values and final checks
+
+Invalid questionnaire values do not terminate the installer. QuickDeploy displays the rejected value and the required format, then opens the same field again. This applies to project names, repository URLs, branches, domains, IP addresses, ports, Linux users, database identifiers, SSH keys, queue settings, cron values, and backup settings.
+
+The final health-check stage checks only components selected for installation. A failed check is reported by service name, written to `/var/log/quickdeploy.log`, and shown as a warning. The generated configuration, cloned application, credentials report, and saved answers are retained.
+
+Git SSH authentication and repository cloning are also recoverable. If either step fails, QuickDeploy displays the provider or Git error and offers to retry, re-enter the repository URL and branch, continue without cloning, or stop deliberately. A successful Bitbucket message containing `authenticated via ssh key` is treated as successful even though Bitbucket disables shell access.
 
 The questionnaire sections are: components, project, network/domain, web server, database, PHP, Node.js, Git, runtime processes, HTTPS, security, and cron/backups.
 
